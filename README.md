@@ -2,7 +2,7 @@
 <img width="586" height="322" alt="image" src="https://github.com/user-attachments/assets/ed496406-511e-4a3a-85d8-578699d2ce7b" />
 
 
-APWorld + RedHook plugin (v8.1) + client for Red Dead Redemption 1 on PC. The Undead Nightmare DLC is not part of it for now, this will most likely change in the future.
+APWorld + RedHook plugin (v8.2) + client for Red Dead Redemption 1 on PC. The Undead Nightmare DLC is not part of it for now, this will most likely change in the future.
 
 > [!CAUTION]
 > This is a beta. The client swaps your save files while you play and backs up your normal saves automatically
@@ -20,7 +20,7 @@ APWorld + RedHook plugin (v8.1) + client for Red Dead Redemption 1 on PC. The Un
 > looks wrong.
 
 ## What you need
-- Red Dead Redemption (PC, Steam) and [Archipelago](https://github.com/ArchipelagoMW/Archipelago/releases) 0.5.0 or newer.
+- Red Dead Redemption (PC, Steam) and [Archipelago](https://github.com/ArchipelagoMW/Archipelago/releases) 0.6.0 or newer.
 - [RedHook](https://www.nexusmods.com/reddeadredemption/mods/192) installed in the game folder.
 - The [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). Most PCs already have it.
 - From the release download: `RDR-AP.red`, `rdr1_ap_hashmap.txt`, `rdr1_ap_scriptmap.txt` (copy all three into the game
@@ -44,6 +44,8 @@ The setting has been reported to switch itself back on for some players, so chec
 2. Start **Red Dead Redemption Client** from the Archipelago Launcher and connect. The client can hang for a second or two
    after you enter your slot name while it moves your save files into place.
 3. If the game is not in the default Steam folder, type `/gamedir <path to the game folder>` once.
+   - "Windows will not let the client write to the game folder" (Rockstar Games Launcher installs): right-click the game
+     folder > Properties > Security > Edit, pick your user and tick **Full control**.
 4. Start the game **after** connecting, and play.
 
 If the game ever misses a check, type `/sendcheck <name>` in the client. Part of the name is enough (`/sendcheck tempest looms`).
@@ -76,7 +78,7 @@ If the game ever misses a check, type `/sendcheck <name>` in the client. Part of
   Every trap shows a warning first and fires 3-5 seconds later.
 - **DeathLink** with themed cowboy death messages. Like some high noon references and other fun things. An incoming
   DeathLink blows John up with an explosion at his feet.
-- A **PopTracker pack** (`RDR-AP_PopTracker.zip`) that tracks your checks and items automatically.
+- A **PopTracker pack** (`RDR-AP_PopTracker.zip`, a separate download on the release page) that tracks your checks and items automatically.
 - **A separate save per multiworld**, and the mod's own progress per multiworld (`rdr1_ap_seeds\<seed>\`).
 
 ## What sends a check
