@@ -18,11 +18,13 @@ WOOD_D = (88, 52, 26, 255)
 BRASS = (196, 152, 62, 255)
 GLASS = (120, 170, 200, 255)
 
-GUN_BG = ((196, 222, 240), (142, 182, 216))
+# Tile colours follow the game's own menus (aged paper, brown ink, deep red accents): guns on pale parchment, throwables
+# on a warmer paper, outfits on worn leather, Dead Eye in its red. Original drawings, the game's look as inspiration.
+GUN_BG = ((240, 228, 196), (210, 188, 142))
 BG = {
     "revolver": GUN_BG, "pistol": GUN_BG, "repeater": GUN_BG, "rifle": GUN_BG, "sniper": GUN_BG, "shotgun": GUN_BG,
-    "thrown": ((248, 234, 170), (222, 196, 112)),      # throwables: light yellow
-    "outfit": ((244, 186, 176), (212, 134, 124)),      # outfits / gangs: light red
+    "thrown": ((238, 212, 156), (206, 168, 102)),      # throwables: warm paper
+    "outfit": ((206, 168, 128), (156, 112, 76)),       # outfits / gangs: worn leather
     "deadeye": ((150, 24, 24), (70, 8, 8)),
 }
 TILE_EDGE = (92, 62, 40, 255)
@@ -90,68 +92,218 @@ def _place(tile, layer, angle=0.0, scale=1.0, dx=0, dy=0):
 
 
 def _finish(img, path):
-    img.resize((64, 64), Image.LANCZOS).save(path)
+    img.resize((128, 128), Image.LANCZOS).save(path)   # shown at 44 px; 128 keeps it sharp on high-dpi screens
 
 
 # ---------------------------------------------------------------- handguns
-def handgun(path, tag, style="revolver", barrel=22, cyl=True, under=False, lever=False, box_mag=False, slide=False,
-            metal=STEEL, grip=WOOD):
-    img, td = _canvas("revolver" if cyl else "pistol")
+NICKEL = (150, 154, 162, 255)
+BLUED = (44, 48, 62, 255)
+RUBBER = (40, 30, 26, 255)
+
+
+def handgun(path, tag, style="cattleman"):
+    """Side view of a handgun, muzzle to the right, drawn after the real gun each one is based on (original drawings):
+    cattleman = single-action army revolver, schofield = top-break revolver, da = swing-out double-action revolver,
+    lemat = nine-shot revolver with a shot barrel underneath, volcanic = brass lever-action pistol,
+    semi = toggle-lock automatic with the long housing behind the grip, highpower = long-slide automatic,
+    mauser = "broomhandle" with the magazine ahead of the trigger."""
+    revolver = style in ("cattleman", "schofield", "da", "lemat")
+    img, td = _canvas("revolver" if revolver else "pistol")
     layer, d = _layer()
-    y = 22                                  # barrel line
-    bx0 = 24
-    _rect(d, bx0, y, bx0 + barrel, y + 5, metal)                           # barrel
-    if under:                                                              # LeMat: shotgun barrel under the main one
-        _rect(d, bx0, y + 6, bx0 + barrel - 6, y + 10, metal)
-    if slide:                                                              # semi-auto slide over the barrel
-        _rect(d, bx0 - 8, y - 3, bx0 + barrel, y + 6, metal, r=1)
-    _poly(d, [(12, y - 1), (bx0 + 2, y - 1), (bx0 + 2, y + 12), (16, y + 14), (12, y + 8)], metal)   # frame
-    if cyl:
-        _rect(d, 17, y - 2, bx0 + 1, y + 9, metal, r=2)                   # cylinder
-        for k in range(3):
-            d.line(((18 + k * 2.4) * S, (y + 1) * S, (18 + k * 2.4) * S, (y + 6) * S), fill=(90, 90, 98, 255), width=S)
-    if box_mag:                                                            # Mauser box magazine in front of the trigger
-        _rect(d, bx0 - 4, y + 6, bx0 + 4, y + 16, metal)
-    d.arc(((14) * S, (y + 8) * S, (24) * S, (y + 18) * S), 0, 180, fill=DARK, width=2 * S)   # trigger guard
-    if lever:                                                              # Volcanic lever under the grip
-        d.arc(((15) * S, (y + 9) * S, (27) * S, (y + 21) * S), 10, 200, fill=metal, width=2 * S)
-    gx = 12
-    _poly(d, [(gx, y + 6), (gx + 7, y + 8), (gx + 2, y + 30), (gx - 7, y + 28)], grip)              # grip
-    d.line(((gx - 4) * S, (y + 14) * S, (gx + 3) * S, (y + 15) * S), fill=WOOD_D, width=S)
-    _rect(d, bx0 + barrel - 3, y - 2, bx0 + barrel - 1, y, metal)         # front sight
-    _place(img, layer, angle=8, scale=1.2, dx=6, dy=1)
+    y = 21                                                                 # top of the barrel
+    line = lambda pts, fill, w=1.0: d.line([(x * S, yy * S) for x, yy in pts], fill=fill, width=max(1, int(w * S)))
+
+    def grip(pts, fill, panel=True):
+        _poly(d, pts, fill)
+        if panel and fill != RUBBER:
+            (x0, y0), (x1, y1) = pts[0], pts[2]
+            line([(x0 + 1.5, y0 + 5), (x1 - 4, y1 - 7)], WOOD_D, 0.8)
+
+    def guard(x0, x1, top, depth=7, fill=DARK):
+        d.arc((x0 * S, (top - depth) * S, x1 * S, (top + depth) * S), 0, 180, fill=fill, width=int(1.6 * S))
+        line([((x0 + x1) / 2 + 1, top), ((x0 + x1) / 2 - 0.5, top + depth - 2.5)], fill, 1.2)   # trigger
+
+    if revolver:
+        metal = {"cattleman": STEEL, "schofield": NICKEL, "da": BLUED, "lemat": STEEL}[style]
+        length = {"cattleman": 22, "schofield": 27, "da": 17, "lemat": 22}[style]
+        fx = 20                                                            # frame front (barrel starts here)
+        fat = style == "lemat"
+        # barrel
+        _rect(d, fx + 8, y, fx + 8 + length, y + 4.4, metal)
+        if style == "cattleman":                                           # ejector rod housing under the barrel
+            _rect(d, fx + 8, y + 4.4, fx + 8 + length - 6, y + 6.6, metal)
+        if style == "schofield":                                           # top rib and the hinge of the top-break
+            _rect(d, fx + 6, y - 1.4, fx + 8 + length - 1, y, metal)
+            _poly(d, [(fx + 8, y + 4.4), (fx + 15, y + 4.4), (fx + 11, y + 9.5), (fx + 7, y + 9.5)], metal)
+            _circle(d, fx + 9.5, y + 7.6, 1.3, DARK)
+        if fat:                                                            # the LeMat's big shot barrel
+            _rect(d, fx + 8, y + 4.4, fx + 8 + length - 7, y + 9.6, metal)
+            _circle(d, fx + 8 + length - 7, y + 7, 1.2, DARK)
+        _rect(d, fx + 8 + length - 2.4, y - 2, fx + 8 + length - 1, y, metal)   # front sight
+        # frame with the top strap, then the cylinder in its window
+        _poly(d, [(fx - 5, y - 0.6), (fx + 9, y - 0.6), (fx + 9, y + 11), (fx + 2, y + 12.5), (fx - 6, y + 9)], metal)
+        ct, cb = (y + 0.6, y + 9.4) if not fat else (y - 0.2, y + 10.6)
+        _rect(d, fx - 1.5, ct, fx + 7.6, cb, metal, r=1.6)
+        for k in range(3 if not fat else 4):                               # flutes
+            yy = ct + 2 + k * (cb - ct - 4) / (2 if not fat else 3)
+            line([(fx, yy), (fx + 6, yy)], (96, 98, 108, 255) if metal != NICKEL else (96, 100, 108, 255), 0.9)
+        # hammer
+        if style == "da":
+            _poly(d, [(fx - 5, y), (fx - 7.5, y - 2.6), (fx - 5.5, y - 3.2), (fx - 3, y - 0.6)], metal)
+        else:
+            _poly(d, [(fx - 4.5, y), (fx - 9, y - 4.6), (fx - 6.8, y - 5.6), (fx - 2.6, y - 0.6)], metal)
+        # trigger guard and grip
+        if style == "da":
+            guard(fx - 3, fx + 8.5, y + 11.5, depth=7.5)
+            grip([(fx - 6, y + 8), (fx + 0.5, y + 11), (fx - 2.5, y + 29), (fx - 12, y + 28), (fx - 11, y + 19)], RUBBER)
+            _circle(d, fx - 6.5, y + 22, 1.4, (88, 70, 60, 255))           # grip medallion
+        elif style == "schofield":
+            guard(fx - 2, fx + 8, y + 11.5)
+            grip([(fx - 6, y + 8), (fx + 0.5, y + 11), (fx - 3, y + 30), (fx - 13, y + 27.5), (fx - 10, y + 16)], WOOD)
+        elif fat:
+            guard(fx - 2, fx + 8, y + 12)
+            line([(fx + 7.5, y + 13), (fx + 10.5, y + 18)], DARK, 1.4)    # the guard's finger spur
+            grip([(fx - 6, y + 8), (fx + 0.5, y + 11.5), (fx - 4, y + 29), (fx - 13.5, y + 26), (fx - 9, y + 15)], WOOD_D)
+            _circle(d, fx - 9, y + 29, 1.6, (0, 0, 0, 0), width=1)         # lanyard ring
+        else:
+            guard(fx - 2, fx + 8, y + 11.5)
+            grip([(fx - 6, y + 8), (fx + 0.5, y + 11), (fx - 5, y + 30), (fx - 15, y + 27), (fx - 9.5, y + 15)], WOOD)
+    elif style == "volcanic":
+        _rect(d, 26, y, 58, y + 3.6, STEEL)                                # barrel
+        _rect(d, 26, y + 3.6, 57, y + 6.6, STEEL)                          # magazine tube under it
+        _rect(d, 56, y - 2, 57.4, y, STEEL)
+        _poly(d, [(13, y - 1), (27, y - 1), (27, y + 9), (22, y + 11.5), (12, y + 9)], BRASS)   # brass receiver
+        _poly(d, [(13.5, y - 1), (9.5, y - 5), (11.5, y - 6), (15.5, y - 1.4)], STEEL)          # hammer
+        d.ellipse((14 * S, (y + 10.5) * S, 26 * S, (y + 21) * S), outline=BRASS, width=int(1.8 * S))   # lever ring
+        d.ellipse((14 * S, (y + 10.5) * S, 26 * S, (y + 21) * S), outline=DARK, width=max(1, S // 3))
+        grip([(12, y + 8), (18, y + 11), (12, y + 30), (2.5, y + 27), (7, y + 16)], WOOD)
+    else:
+        if style == "mauser":
+            _rect(d, 30, y + 1, 59, y + 3.6, BLUED)                        # thin barrel
+            _rect(d, 57, y - 0.8, 58.4, y + 1, BLUED)
+            _rect(d, 12, y - 0.6, 31, y + 7.6, BLUED, r=1)                 # square receiver
+            _rect(d, 21, y + 7.6, 30, y + 17, BLUED, r=1)                  # magazine ahead of the trigger
+            _poly(d, [(12.5, y), (8.5, y - 3.6), (10.6, y - 4.8), (15, y - 0.4)], BLUED)        # hammer
+            _rect(d, 16, y - 2.4, 19, y - 0.6, BLUED)                      # rear sight
+            guard(13.5, 21.5, y + 8, depth=6)
+            _poly(d, [(11, y + 7), (16, y + 8.6), (12.5, y + 30), (5.5, y + 29.4), (8, y + 17)], WOOD_D)   # broomhandle
+            for k in range(6):
+                line([(8.2 - k * 0.25, y + 14 + k * 2.6), (14 - k * 0.3, y + 14.8 + k * 2.6)], WOOD, 0.7)
+            _circle(d, 9, y + 31, 1.5, (0, 0, 0, 0), width=1)
+        elif style == "semi":                                              # Borchardt C-93: thin barrel, toggle housing far behind the grip
+            _rect(d, 34, y + 1.2, 59, y + 3.8, BLUED)                      # barrel
+            _rect(d, 57, y - 0.6, 58.4, y + 1.2, BLUED)
+            _rect(d, 16, y - 0.4, 35, y + 6.4, BLUED, r=1)                 # receiver
+            _poly(d, [(16, y + 0.4), (8, y + 1.4), (4.5, y + 5), (5.5, y + 10.5), (10, y + 12), (16, y + 8)], BLUED)   # rear spring housing
+            _circle(d, 20.5, y - 0.6, 2.4, STEEL)                          # toggle knobs
+            _circle(d, 20.5, y - 0.6, 0.9, DARK)
+            guard(27, 35.5, y + 6.6, depth=6)
+            _poly(d, [(18.5, y + 6.4), (27, y + 6.4), (25.5, y + 28), (16, y + 28)], BLUED)        # grip frame (magazine inside)
+            _rect(d, 18.2, y + 9.5, 24.8, y + 25.5, WOOD_D, r=1)                                   # grip panel
+            for k in range(5):
+                line([(19, y + 12 + k * 2.8), (24, y + 12 + k * 2.8)], WOOD, 0.7)
+            _rect(d, 16.5, y + 28, 25.5, y + 29.8, DARK)                   # magazine base
+        else:                                                              # FN Model 1903: long, slab-sided slide
+            sx1 = 57
+            _rect(d, 12, y - 1, sx1, y + 6, STEEL, r=1)                    # slide
+            _rect(d, sx1, y + 1.4, sx1 + 2, y + 4.2, DARK)                 # muzzle
+            _rect(d, sx1 - 4, y - 2.6, sx1 - 2.6, y - 1, DARK)             # front sight
+            for k in range(6):                                             # slide serrations
+                line([(14.5 + k * 1.5, y + 0.4), (14.5 + k * 1.5, y + 4.6)], (92, 94, 104, 255), 0.7)
+            _poly(d, [(13, y + 6), (sx1 - 10, y + 6), (sx1 - 10, y + 9), (28, y + 11), (13, y + 11)], STEEL)   # frame
+            guard(20.5, 30, y + 11, depth=6.5)
+            _poly(d, [(12.5, y + 9), (22, y + 11), (19.5, y + 31), (8.5, y + 30)], STEEL)          # grip
+            _rect(d, 11.8, y + 12.5, 18.8, y + 28, RUBBER, r=1)
+            _circle(d, 15.2, y + 20, 1.5, (88, 70, 60, 255))
+    _place(img, layer, angle=6, scale=1.03, dx=1, dy=3)
     _tag(td, tag)
     _finish(img, path)
 
 
+def story_icon(path, what):
+    """Story progress tiles: dice (Liar's Dice opens), sombrero (Mexico opens), pines (West Elizabeth opens), grave (Seth)."""
+    kind = {"dice": "thrown", "mexico": "outfit", "we": "revolver", "seth": "outfit"}[what]
+    img, d = _canvas(kind)
+    INK = (60, 36, 20, 255)
+    if what == "dice":
+        for (x, y, pips) in ((12, 22, [(0.25, 0.25), (0.75, 0.75), (0.5, 0.5)]), (32, 30, [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75), (0.5, 0.5)])):
+            d.rounded_rectangle((x * S + 2 * S, y * S + 2 * S, (x + 20) * S + 2 * S, (y + 20) * S + 2 * S), 4 * S, fill=(0, 0, 0, 90))
+            d.rounded_rectangle((x * S, y * S, (x + 20) * S, (y + 20) * S), 4 * S, fill=(244, 238, 222, 255), outline=INK, width=S)
+            for px, py in pips:
+                _circle(d, x + 20 * px, y + 20 * py, 2.2, (150, 24, 24, 255), outline=(90, 10, 10, 255))
+    elif what == "mexico":
+        d.ellipse((6 * S, 34 * S, 58 * S, 50 * S), fill=(214, 176, 110, 255), outline=INK, width=S)          # brim
+        _poly(d, [(22, 40), (26, 23), (32, 19), (38, 23), (42, 40)], (224, 190, 124, 255), INK)                # crown
+        d.arc((21 * S, 33 * S, 43 * S, 45 * S), 0, 180, fill=(170, 40, 34, 255), width=3 * S)                # band
+        d.arc((8 * S, 36 * S, 56 * S, 49 * S), 20, 160, fill=(170, 40, 34, 255), width=S)
+        for k in range(5):
+            _circle(d, 14 + k * 9, 47.5 - abs(2 - k) * 1.4, 1.2, (52, 110, 64, 255), outline=INK)
+    elif what == "we":
+        _poly(d, [(6, 50), (24, 20), (33, 34), (41, 24), (58, 50)], (132, 130, 136, 255), INK)                # peaks
+        _poly(d, [(19.5, 27.5), (24, 20), (28.5, 27), (25.5, 29.5), (23, 27)], (240, 240, 244, 255), None)
+        _poly(d, [(38, 28), (41, 24), (44, 28.5), (41, 30)], (240, 240, 244, 255), None)
+        for x, h in ((14, 22), (30, 26), (47, 22)):                                                           # pines
+            _rect(d, x - 1, 50 - 4, x + 1, 52, (96, 60, 30, 255))
+            for k in range(3):
+                w = 8 - k * 2.2
+                _poly(d, [(x - w, 48 - k * h / 4), (x, 48 - h / 2.6 - k * h / 4), (x + w, 48 - k * h / 4)], (44, 96, 60, 255), (24, 56, 36, 255))
+    else:                                                                                                     # Seth: a grave
+        d.ellipse((10 * S, 44 * S, 54 * S, 54 * S), fill=(96, 64, 40, 255), outline=INK, width=S)            # mound
+        d.rounded_rectangle((21 * S, 14 * S, 43 * S, 48 * S), 10 * S, fill=(150, 148, 152, 255), outline=INK, width=S)
+        d.rectangle((21 * S, 36 * S, 43 * S, 48 * S), fill=(150, 148, 152, 255), outline=None)
+        d.line((21 * S, 34 * S, 21 * S, 48 * S), fill=INK, width=S)
+        d.line((43 * S, 34 * S, 43 * S, 48 * S), fill=INK, width=S)
+        d.line((32 * S, 20 * S, 32 * S, 34 * S), fill=(70, 70, 76, 255), width=2 * S)                         # cross
+        d.line((27 * S, 25 * S, 37 * S, 25 * S), fill=(70, 70, 76, 255), width=2 * S)
+        d.line((27 * S, 39 * S, 37 * S, 39 * S), fill=(110, 108, 112, 255), width=S)
+        d.line((27 * S, 42 * S, 35 * S, 42 * S), fill=(110, 108, 112, 255), width=S)
+    _finish(img, path)
+
+
 # ---------------------------------------------------------------- long guns
-def long_gun(path, tag, kind="repeater", barrel=34, lever=False, tube=False, bolt=False, scope=False, pump=False,
-             double=False, short=False, receiver=STEEL, stock=WOOD, semi=False):
+def long_gun(path, tag, kind="repeater", barrel=26, lever=False, tube=False, bolt=False, scope=False, pump=False,
+             double=False, short=False, receiver=STEEL, stock=WOOD, semi=False, hammer=False, forearm="short",
+             heavy=False, butt_mag=False):
+    """Side view of a long gun, drawn level and then tilted. barrel is the barrel length in tile pixels (20 carbine ..
+    32 long rifle) so the guns read by length; forearm is "none", "short" or "full" (military rifles)."""
     img, td = _canvas(kind)
     layer, d = _layer()
     y = 30
-    bt = 4.5 if kind == "shotgun" else 2.2          # barrel thickness: rifles are slim, shotguns fat
-    length = barrel if not short else barrel // 2
-    rx0, rx1 = 22, 32                                                       # receiver
-    bx1 = min(rx1 + length, 60)
+    bt = 4.5 if kind == "shotgun" else 3.2 if heavy else 2.2   # barrel thickness: rifles slim, Buffalo heavy, shotguns fat
+    stock_len = 16 if not short else 9
+    rx0 = 4 + stock_len                                                     # receiver
+    rx1 = rx0 + 9
+    bx1 = min(rx1 + (barrel if not short else barrel // 2), 62)
     if double:
         _rect(d, rx1, y - 2, bx1, y + 2, STEEL)
         _rect(d, rx1, y + 2, bx1, y + 6, STEEL)
     else:
         _rect(d, rx1, y, bx1, y + bt, STEEL)                                # barrel
+        if heavy:                                                           # octagonal barrel flat
+            d.line((rx1 * S, (y + bt / 2) * S, bx1 * S, (y + bt / 2) * S), fill=(90, 90, 98, 255), width=S)
     if tube:
         tb = y + bt + 0.6
         _rect(d, rx1, tb, bx1 - 3, tb + (3 if kind == "shotgun" else 1.8), STEEL)   # magazine tube
+    fa_y = y + bt + (0 if not tube else (3.6 if kind == "shotgun" else 2.4))
     if pump:
-        _rect(d, rx1 + 6, y + 4, rx1 + 18, y + 9, WOOD_D, r=1)              # pump grip
-    elif not short:
-        _rect(d, rx1, y + bt, min(rx1 + 16, bx1 - 4), y + bt + (4 if kind == "shotgun" else 3), stock, r=1)   # forearm
+        _rect(d, rx1 + 5, fa_y - 0.5, rx1 + 15, fa_y + 4.5, WOOD_D, r=1)    # pump slide
+    elif forearm == "full" and not short:
+        _rect(d, rx1, y + bt, bx1 - 4, y + bt + 3, stock, r=1)              # military full-length stock
+        for bx in (rx1 + 9, bx1 - 8):                                       # barrel bands
+            _rect(d, bx, y - 0.4, bx + 1.4, y + bt + 3, STEEL)
+    elif forearm == "short" and not short:
+        _rect(d, rx1, fa_y, rx1 + 13, fa_y + (4 if kind == "shotgun" else 3), stock, r=1)
     _rect(d, rx0, y - 2, rx1 + 1, y + 7, receiver, r=1)
-    if semi:
-        _rect(d, rx0 + 2, y - 4, rx1, y - 2, STEEL)
-    stock_len = 18 if not short else 12
+    if semi:                                                                # humpback receiver
+        _poly(d, [(rx0, y - 2), (rx0 + 2, y - 6), (rx1 - 1, y - 6), (rx1 + 1, y - 2)], STEEL)
+    if hammer:                                                              # external hammer spur
+        _poly(d, [(rx0 + 1, y - 2), (rx0 - 1.5, y - 6), (rx0 + 0.8, y - 6.5), (rx0 + 3.4, y - 2)], STEEL)
     _poly(d, [(rx0, y), (rx0, y + 6), (rx0 - stock_len, y + 13), (rx0 - stock_len - 1, y + 5),
               (rx0 - stock_len + 2, y + 2)], stock)                          # stock
+    if butt_mag:                                                            # Evans: magazine in the butt, brass cap
+        _poly(d, [(rx0 - stock_len - 1, y + 5), (rx0 - stock_len + 2, y + 2), (rx0 - stock_len + 3.5, y + 3),
+                  (rx0 - stock_len + 2, y + 13.5), (rx0 - stock_len, y + 13)], BRASS)
+        d.line(((rx0 - 2) * S, (y + 3.5) * S, (rx0 - stock_len + 3) * S, (y + 8) * S), fill=WOOD_D, width=S)
     d.arc(((rx0 + 1) * S, (y + 5) * S, (rx0 + 9) * S, (y + 13) * S), 0, 180, fill=DARK, width=2 * S)  # trigger guard
     if lever:
         d.arc(((rx0 - 2) * S, (y + 5) * S, (rx0 + 10) * S, (y + 17) * S), 0, 200, fill=STEEL, width=2 * S)
@@ -163,7 +315,9 @@ def long_gun(path, tag, kind="repeater", barrel=34, lever=False, tube=False, bol
         _rect(d, rx1 + 10, y - 9, rx1 + 13, y - 3, DARK)
         _rect(d, rx0 - 1, y - 9, rx0 + 2, y - 3, DARK)
         d.line(((rx0 + 3) * S, (y - 7) * S, (rx1 + 9) * S, (y - 7) * S), fill=GLASS, width=S)
-    _place(img, layer, angle=24, scale=1.04 if not short else 1.3, dx=1, dy=0)
+    elif kind != "shotgun":
+        _rect(d, bx1 - 3, y - 1.6, bx1 - 1.5, y, STEEL)                     # front sight
+    _place(img, layer, angle=24, scale=1.12 if not short else 1.3, dx=0, dy=-1)
     _tag(td, tag)
     _finish(img, path)
 
@@ -221,8 +375,9 @@ def thrown(path, what, tag):
 
 
 # ---------------------------------------------------------------- outfits and Dead Eye
-def outfit(path, hat, coat, accent, tag, style="cowboy", skin=(222, 184, 150, 255), badge=False, bandolier=False,
-           bandana=None, serape=None, buttons=None, mustache=False, tie=None):
+def outfit(path, hat, coat, accent, tag, style="cowboy", skin=(214, 176, 142, 255), badge=False, bandolier=False,
+           bandana=None, serape=None, buttons=None, mustache=False, tie=None, eyepatch=False, neckerchief=None,
+           fur=None, vest=None):
     img, d = _canvas("outfit")
     # body / coat
     _poly(d, [(16, 60), (20, 38), (32, 34), (44, 38), (48, 60)], coat)
@@ -231,6 +386,8 @@ def outfit(path, hat, coat, accent, tag, style="cowboy", skin=(222, 184, 150, 25
         for k, c in enumerate(serape[1:]):
             yy = 40 + k * 3.5
             d.line((19 * S, (yy + 4) * S, 32 * S, (yy - 0.5) * S, 45 * S, (yy + 4) * S), fill=c, width=int(1.6 * S))
+    if vest:                                                               # open coat over a waistcoat
+        _poly(d, [(25, 60), (26, 37), (32, 35), (38, 37), (39, 60)], vest)
     _poly(d, [(29, 35), (32, 44), (35, 35)], accent)                       # shirt / collar
     if tie:
         _poly(d, [(31, 36), (33, 36), (33.6, 43), (32, 45), (30.4, 43)], tie)
@@ -253,8 +410,21 @@ def outfit(path, hat, coat, accent, tag, style="cowboy", skin=(222, 184, 150, 25
             a_ = math.radians(-90 + k * 36)
             pts.append((cx + math.cos(a_) * r, cy + math.sin(a_) * r))
         _poly(d, pts, (236, 212, 96, 255), outline=(120, 90, 30, 255))
-    # head
+    if fur:                                                                # pelt collar
+        _poly(d, [(21, 40), (24, 34), (32, 37.5), (40, 34), (43, 40), (32, 43)], fur)
+        for k in range(7):
+            d.line(((23 + k * 3) * S, 39.5 * S, (23.6 + k * 3) * S, 36.8 * S), fill=(60, 42, 26, 255), width=S)
+    if neckerchief:                                                        # bandana hanging loose on the chest
+        _poly(d, [(25.5, 33.5), (38.5, 33.5), (32, 44)], neckerchief)
+    # head (John: stubble, scars on the cheek)
     _circle(d, 32, 27, 7, skin)
+    d.pieslice((25 * S, 20 * S, 39 * S, 34 * S), 10, 170, fill=tuple(int(c * 0.82) for c in skin[:3]) + (255,))
+    d.arc((25 * S, 20 * S, 39 * S, 34 * S), 0, 360, fill=DARK, width=1)
+    d.line((35.2 * S, 26.2 * S, 37 * S, 28.6 * S), fill=(150, 96, 84, 255), width=S)
+    d.line((34.2 * S, 27 * S, 35.6 * S, 29.4 * S), fill=(150, 96, 84, 255), width=S)
+    if eyepatch:
+        d.line((25.5 * S, 22.5 * S, 38.5 * S, 26 * S), fill=BLACK, width=S)
+        _circle(d, 29.2, 25.4, 2.1, BLACK)
     if mustache:
         _poly(d, [(27.5, 30), (32, 28.6), (36.5, 30), (35, 31.4), (32, 30.4), (29, 31.4)], (52, 34, 24, 255))
     if bandana:                                                            # bandit mask over the lower face
@@ -281,6 +451,14 @@ def outfit(path, hat, coat, accent, tag, style="cowboy", skin=(222, 184, 150, 25
         for k in range(6):
             d.line(((24 + k * 3) * S, 20 * S, (24.5 + k * 3) * S, 17 * S), fill=(70, 50, 30, 255), width=S)
         d.line((41 * S, 19 * S, 46 * S, 30 * S), fill=hat, width=2 * S)    # tail
+    elif style == "headband":                                              # no hat: dark hair and a cloth band
+        d.pieslice((24.4 * S, 18.6 * S, 39.6 * S, 34 * S), 180, 360, fill=(46, 34, 28, 255), outline=DARK)
+        d.line((25 * S, 23.4 * S, 39 * S, 23.4 * S), fill=accent, width=int(2.2 * S))
+        d.line((39 * S, 23.4 * S, 42.5 * S, 28 * S), fill=accent, width=int(1.6 * S))
+    elif style == "flatcap":
+        d.pieslice((23.6 * S, 13 * S, 40.4 * S, 28 * S), 180, 360, fill=hat, outline=DARK)
+        _poly(d, [(24, 20.5), (40.4, 20.5), (45.5, 22.6), (24.5, 22.4)], hat)
+        _circle(d, 32, 14.4, 0.9, DARK)
     elif style == "miner":                                                 # floppy brim, rolled sleeves look
         d.ellipse((17 * S, 17 * S, 47 * S, 23 * S), fill=hat, outline=DARK)
         d.pieslice((24 * S, 9 * S, 40 * S, 27 * S), 180, 360, fill=hat, outline=DARK)
@@ -324,27 +502,27 @@ def dead_eye(path, level=0):
 # ---------------------------------------------------------------- the set
 def weapon_icon(name, path):
     W = {
-        "Cattleman Revolver": lambda p: handgun(p, "CAT", barrel=20),
-        "Schofield Revolver": lambda p: handgun(p, "SCH", barrel=25, metal=(70, 76, 90, 255)),
-        "Double Action Revolver": lambda p: handgun(p, "DA", barrel=17, grip=(60, 40, 30, 255)),
-        "LeMat Revolver": lambda p: handgun(p, "LM", barrel=22, under=True),
-        "Volcanic Pistol": lambda p: handgun(p, "VOL", barrel=24, cyl=False, lever=True, metal=BRASS),
-        "Semi-Auto Pistol": lambda p: handgun(p, "SA", barrel=20, cyl=False, slide=True),
-        "High Power Pistol": lambda p: handgun(p, "HP", barrel=24, cyl=False, slide=True, grip=(50, 40, 34, 255)),
-        "Mauser Pistol": lambda p: handgun(p, "MAU", barrel=24, cyl=False, box_mag=True),
-        "Carbine Repeater": lambda p: long_gun(p, "CAR", barrel=24, lever=True, tube=True),
-        "Winchester Repeater": lambda p: long_gun(p, "WIN", barrel=30, lever=True, tube=True),
-        "Henry Repeater": lambda p: long_gun(p, "HEN", barrel=30, lever=True, tube=True, receiver=BRASS),
-        "Evans Repeater": lambda p: long_gun(p, "EV", barrel=34, lever=True, tube=True, stock=WOOD_D),
-        "Springfield Rifle": lambda p: long_gun(p, "SPR", kind="rifle", barrel=34),
-        "Bolt Action Rifle": lambda p: long_gun(p, "BA", kind="rifle", barrel=34, bolt=True),
-        "Buffalo Rifle": lambda p: long_gun(p, "BUF", kind="rifle", barrel=38, stock=WOOD_D),
-        "Rolling Block Rifle": lambda p: long_gun(p, "RB", kind="sniper", barrel=36, scope=True),
-        "Carcano Rifle": lambda p: long_gun(p, "CRC", kind="sniper", barrel=36, scope=True, bolt=True),
-        "Sawed-Off Shotgun": lambda p: long_gun(p, "SAW", kind="shotgun", barrel=30, double=True, short=True),
-        "Double Barrel Shotgun": lambda p: long_gun(p, "DBL", kind="shotgun", barrel=30, double=True),
-        "Pump Action Shotgun": lambda p: long_gun(p, "PMP", kind="shotgun", barrel=30, pump=True, tube=True),
-        "Semi-Auto Shotgun": lambda p: long_gun(p, "SAS", kind="shotgun", barrel=30, tube=True, semi=True),
+        "Cattleman Revolver": lambda p: handgun(p, "CAT", "cattleman"),
+        "Schofield Revolver": lambda p: handgun(p, "SCH", "schofield"),
+        "Double Action Revolver": lambda p: handgun(p, "DA", "da"),
+        "LeMat Revolver": lambda p: handgun(p, "LM", "lemat"),
+        "Volcanic Pistol": lambda p: handgun(p, "VOL", "volcanic"),
+        "Semi-Auto Pistol": lambda p: handgun(p, "SA", "semi"),
+        "High Power Pistol": lambda p: handgun(p, "HP", "highpower"),
+        "Mauser Pistol": lambda p: handgun(p, "MAU", "mauser"),
+        "Carbine Repeater": lambda p: long_gun(p, "CAR", barrel=20, lever=True, hammer=True),             # Spencer carbine: no tube under the barrel
+        "Winchester Repeater": lambda p: long_gun(p, "WIN", barrel=26, lever=True, tube=True),
+        "Henry Repeater": lambda p: long_gun(p, "HEN", barrel=27, lever=True, tube=True, receiver=BRASS, forearm="none"),
+        "Evans Repeater": lambda p: long_gun(p, "EV", barrel=28, lever=True, stock=WOOD_D, butt_mag=True),
+        "Springfield Rifle": lambda p: long_gun(p, "SPR", kind="rifle", barrel=27, hammer=True),          # trapdoor cavalry carbine: half stock
+        "Bolt Action Rifle": lambda p: long_gun(p, "BA", kind="rifle", barrel=30, bolt=True, forearm="full"),
+        "Buffalo Rifle": lambda p: long_gun(p, "BUF", kind="rifle", barrel=33, hammer=True, heavy=True, stock=WOOD_D),
+        "Rolling Block Rifle": lambda p: long_gun(p, "RB", kind="sniper", barrel=31, scope=True, hammer=True),
+        "Carcano Rifle": lambda p: long_gun(p, "CRC", kind="sniper", barrel=30, scope=True, bolt=True, forearm="full"),
+        "Sawed-Off Shotgun": lambda p: long_gun(p, "SAW", kind="shotgun", barrel=26, double=True, short=True),
+        "Double Barrel Shotgun": lambda p: long_gun(p, "DBL", kind="shotgun", barrel=26, double=True, hammer=True),
+        "Pump Action Shotgun": lambda p: long_gun(p, "PMP", kind="shotgun", barrel=26, pump=True, tube=True),
+        "Semi-Auto Shotgun": lambda p: long_gun(p, "SAS", kind="shotgun", barrel=26, tube=True, semi=True),
         "Throwing Knives": lambda p: thrown(p, "knives", ""),
         "Fire Bottles": lambda p: thrown(p, "bottle", ""),
         "Dynamite": lambda p: thrown(p, "dynamite", ""),
@@ -358,29 +536,45 @@ LIGHT = (226, 188, 154, 255)
 BLACK = (24, 22, 26, 255)
 WHITE = (238, 234, 224, 255)
 
+JOHN_HAT = (58, 44, 34, 255)      # John's own dark, worn cowboy hat
+DENIM = (86, 100, 124, 255)       # his waistcoat
+SHIRT = (196, 170, 132, 255)      # his light-brown shirt
+
+# Every outfit is John Marston wearing what that outfit changes (descriptions: the Red Dead wiki's outfit page). Original
+# drawings. The three uniforms and Gentleman's Attire are not items but keep a look in case they are needed again.
 OUTFIT_LOOK = {
-    # gentlemen and suits
-    "Gentleman's Attire": dict(hat=BLACK, coat=(46, 46, 56, 255), accent=WHITE, tag="GEN", style="tophat", tie=(150, 30, 40, 255), mustache=True),
-    "Elegant Suit": dict(hat=(64, 54, 46, 255), coat=(112, 98, 84, 255), accent=WHITE, tag="SUIT", style="bowler", tie=(40, 60, 110, 255)),
-    "Savvy Merchant Outfit": dict(hat=(70, 44, 44, 255), coat=(104, 52, 62, 255), accent=(230, 210, 140, 255), tag="MER", style="bowler", tie=(200, 170, 60, 255), mustache=True),
+    "Gentleman's Attire": dict(hat=BLACK, coat=(46, 46, 56, 255), accent=WHITE, tag="GEN", style="tophat", tie=(150, 30, 40, 255)),
     "Bureau Uniform": dict(hat=BLACK, coat=(54, 56, 66, 255), accent=WHITE, tag="BUR", style="bowler", tie=BLACK, badge=True),
-    "Deadly Assassin Outfit": dict(hat=BLACK, coat=(26, 26, 30, 255), accent=(176, 24, 24, 255), tag="DA", style="wide", tie=(176, 24, 24, 255)),
-    # gangs
-    "Walton's Gang Outfit": dict(hat=BLACK, coat=(96, 70, 50, 255), accent=(150, 110, 60, 255), tag="WAL", style="tophat", bandana=(130, 40, 32, 255)),
-    "Bollard Twins Outfit": dict(hat=(116, 92, 60, 255), coat=(92, 108, 78, 255), accent=(70, 50, 30, 255), tag="BOL", style="cowboy", bandana=(70, 90, 140, 255)),
-    "Treasure Hunter Outfit": dict(hat=(132, 112, 76, 255), coat=(146, 126, 90, 255), accent=(196, 152, 62, 255), tag="TH", style="miner", mustache=True),
-    "Bandito Outfit": dict(hat=(150, 110, 60, 255), coat=(120, 50, 40, 255), accent=(240, 200, 80, 255), tag="BAN", style="sombrero", skin=TAN, mustache=True, bandolier=True),
-    "Reyes' Rebels Outfit": dict(hat=(176, 146, 92, 255), coat=WHITE, accent=(190, 30, 30, 255), tag="REB", style="sombrero", skin=TAN, mustache=True, bandolier=True),
-    "Mexican Poncho": dict(hat=(160, 124, 74, 255), coat=(90, 60, 40, 255), accent=(70, 40, 24, 255), tag="PON", style="sombrero", skin=TAN,
-                           serape=[(176, 60, 40, 255), (240, 200, 90, 255), (40, 110, 90, 255), (240, 230, 210, 255)]),
-    # law and army
     "U.S. Army Uniform": dict(hat=(44, 54, 92, 255), coat=(52, 66, 116, 255), accent=(220, 190, 80, 255), tag="ARMY", style="kepi", buttons=(230, 196, 80, 255)),
-    "U.S. Marshal Uniform": dict(hat=WHITE, coat=(84, 72, 60, 255), accent=(220, 200, 80, 255), tag="USM", style="cowboy", badge=True, mustache=True),
-    # frontier
-    "Legend of the West": dict(hat=WHITE, coat=(156, 124, 84, 255), accent=(196, 152, 62, 255), tag="LEG", style="wide", badge=True),
-    "Duster Coat": dict(hat=(84, 62, 42, 255), coat=(160, 128, 86, 255), accent=(112, 80, 50, 255), tag="DUS", style="wide"),
-    "Rancher Outfit": dict(hat=(190, 160, 100, 255), coat=(92, 102, 134, 255), accent=(200, 180, 140, 255), tag="RAN", style="cowboy"),
-    "Expert Hunter Outfit": dict(hat=(120, 90, 56, 255), coat=(112, 82, 52, 255), accent=(200, 180, 140, 255), tag="HUN", style="furcap", mustache=True),
+    "U.S. Marshal Uniform": dict(hat=WHITE, coat=(84, 72, 60, 255), accent=(220, 200, 80, 255), tag="USM", style="cowboy", badge=True),
+    # a sombrero and two crossed bandoliers over his own clothes
+    "Bandito Outfit": dict(hat=(176, 142, 88, 255), coat=DENIM, accent=SHIRT, tag="BAN", style="sombrero", bandolier=True),
+    # his hat, with a red bandana hanging loose across the chest
+    "Bollard Twins Outfit": dict(hat=JOHN_HAT, coat=(104, 78, 54, 255), accent=SHIRT, tag="BOL", style="wide", neckerchief=(170, 36, 32, 255)),
+    # black waistcoat and duster, and an eyepatch
+    "Deadly Assassin Outfit": dict(hat=BLACK, coat=(30, 28, 32, 255), accent=(120, 118, 122, 255), tag="DA", style="wide", eyepatch=True, vest=(52, 50, 56, 255)),
+    # his cowboy outfit under a brown leather duster
+    "Duster Coat": dict(hat=JOHN_HAT, coat=(128, 92, 58, 255), accent=SHIRT, tag="DUS", style="wide", vest=DENIM),
+    # blazer, formal waistcoat and tie
+    "Elegant Suit": dict(hat=JOHN_HAT, coat=(72, 70, 80, 255), accent=WHITE, tag="SUIT", style="wide", tie=(120, 28, 36, 255), vest=(120, 112, 100, 255)),
+    # winter clothing made of pelts
+    "Expert Hunter Outfit": dict(hat=(120, 90, 56, 255), coat=(124, 96, 64, 255), accent=(200, 180, 140, 255), tag="HUN", style="furcap", fur=(92, 66, 40, 255)),
+    # black waistcoat and duster in place of the blue waistcoat
+    "Legend of the West": dict(hat=(36, 32, 34, 255), coat=(44, 40, 42, 255), accent=SHIRT, tag="LEG", style="wide", vest=(24, 22, 26, 255), buttons=(170, 150, 96, 255)),
+    # his cowboy outfit with a worn old poncho over it
+    "Mexican Poncho": dict(hat=JOHN_HAT, coat=(90, 60, 40, 255), accent=SHIRT, tag="PON", style="wide",
+                           serape=[(150, 104, 70, 255), (196, 160, 110, 255), (104, 70, 46, 255), (196, 160, 110, 255)]),
+    # grey shirt and grey waistcoat, his usual hat
+    "Rancher Outfit": dict(hat=JOHN_HAT, coat=(128, 128, 132, 255), accent=(168, 168, 170, 255), tag="RAN", style="wide"),
+    # a different poncho, a headband in place of the hat
+    "Reyes' Rebels Outfit": dict(hat=BLACK, coat=(90, 60, 40, 255), accent=(176, 36, 32, 255), tag="REB", style="headband",
+                                 serape=[(224, 214, 190, 255), (176, 36, 32, 255), (60, 100, 76, 255), (176, 36, 32, 255)]),
+    # his cowboy outfit with a flat cap and a blue coat
+    "Savvy Merchant Outfit": dict(hat=(88, 84, 78, 255), coat=(52, 70, 112, 255), accent=SHIRT, tag="MER", style="flatcap", vest=DENIM),
+    # a dirty pink shirt
+    "Treasure Hunter Outfit": dict(hat=(112, 96, 70, 255), coat=(190, 138, 132, 255), accent=(206, 160, 152, 255), tag="TH", style="miner"),
+    # a different shirt and hat
+    "Walton's Gang Outfit": dict(hat=(150, 120, 78, 255), coat=(126, 58, 42, 255), accent=(206, 190, 160, 255), tag="WAL", style="cowboy"),
 }
 
 
@@ -424,9 +618,10 @@ def badge(d, name, x, y):
         d.ellipse((x - 2, y - 19, x + 2, y - 15), fill=(150, 30, 26, 255))   # the nail
 
 
-def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhere_pins=()):
-    """Hand-drawn style frontier map: parchment, three territories with rough borders, a river border, mountains,
-    cacti and pines, a compass rose and a title ribbon. Original artwork."""
+def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhere_pins=(), title_box=None, compass=None):
+    """Hand-drawn style frontier map in the spirit of the game's own map: aged parchment, the territories laid out like the
+    real ones (New Austin west, West Elizabeth north-east, Mexico along the south), sandstone mesas and cacti, pines and
+    peaks, adobe huts, a compass rose and a title ribbon. Original artwork."""
     import random
     rnd = random.Random(seed)
     img = Image.new("RGBA", (W, H), (0, 0, 0, 255))
@@ -441,7 +636,7 @@ def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhe
     for k in range(18):                                                    # burnt edge
         d.rectangle((k, k, W - 1 - k, H - 1 - k), outline=(110 - k * 3, 70 - k * 2, 40 - k, 255))
 
-    tint = {"West Elizabeth": (126, 156, 104), "New Austin": (204, 164, 104), "Nuevo Paraiso": (206, 132, 88)}
+    tint = {"West Elizabeth": (140, 160, 112), "New Austin": (214, 176, 118), "Nuevo Paraiso": (212, 146, 98)}
 
     def rough(box):
         x0, y0, x1, y1 = box
@@ -491,22 +686,36 @@ def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhe
                       fill=(46, 86, 54, 255))
         d.rectangle((x - s * 0.08, y, x + s * 0.08, y + s * 0.18), fill=(90, 60, 30, 255))
 
+    scenery = []                                                             # (y, x, size, drawer), drawn back to front
+
     def clear(x, y, s):
-        # a pin is a 36 px square with its label under it (y + 22 .. y + 42, up to ~70 px each side): keep scenery off both
+        # a pin is a 36 px square with its label under it (y + 22 .. y + 42, up to ~70 px each side): keep scenery off
+        # both, and off other scenery so nothing piles up
         for px, py in keepout:
             if px - 66 - s * 0.6 < x < px + 66 + s * 0.6 and py - 24 < y < py + 46 + s:
                 return False
-        return True
+        return all(abs(qx - x) > (qs + s) * 0.7 or abs(qy - y) > (qs + s) * 0.5 for qy, qx, qs, _ in scenery)
 
-    def scatter(box, fn, count, s):
+    def scatter(box, fn, count, s, band=None, x_min=0):
+        # band: (top, bottom) offsets from the box top for the base line; x_min: keep clear of the region's name label
         x0, y0, x1, y1 = box
+        top, bottom = band or (70, y1 - y0 - 20)
         placed, tries = 0, 0
-        while placed < count and tries < count * 40:
+        while placed < count and tries < count * 60:
             tries += 1
-            x, y, size = rnd.uniform(x0 + 30, x1 - 30), rnd.uniform(y0 + 70, y1 - 20), s * rnd.uniform(0.8, 1.2)
+            x, y, size = rnd.uniform(x0 + 30 + x_min, x1 - 30), rnd.uniform(y0 + top, y0 + bottom), s * rnd.uniform(0.8, 1.2)
             if clear(x, y, size):
-                fn(x, y, size)
+                scenery.append((y, x, size, fn))
                 placed += 1
+
+    def mesa(x, y, s):                                                       # flat-topped sandstone butte, New Austin style
+        rock, shade, ink = (178, 92, 58, 255), (140, 66, 40, 255), (84, 40, 22, 255)
+        w, h = s * 1.2, s * 1.1
+        d.polygon([(x - w, y), (x - w * 0.55, y - h), (x + w * 0.55, y - h), (x + w, y)], fill=rock, outline=ink)
+        d.polygon([(x + w * 0.2, y), (x + w * 0.35, y - h), (x + w * 0.55, y - h), (x + w, y)], fill=shade)
+        for k in (0.35, 0.65):                                               # rock strata
+            yy, inset = y - h * k, w * 0.45 * k
+            d.line([(x - w + inset, yy), (x + w - inset, yy)], fill=ink, width=1)
 
     def adobe(x, y, s):
         wall, dark = (200, 140, 92, 255), (120, 70, 40, 255)
@@ -518,11 +727,17 @@ def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhe
         d.rectangle((x - s * 0.15, y - s * 0.38, x + s * 0.15, y), fill=(84, 52, 30, 255))      # door
         d.rectangle((x + s * 0.3, y - s * 0.5, x + s * 0.5, y - s * 0.32), fill=(84, 52, 30, 255))  # window
 
+    # a skyline along the top of each territory (between its name label and the first row of pins), then fill-in
+    scatter(we, mountain, 4, 30, band=(52, 66), x_min=300)
+    scatter(we, mountain, 3, 28)
     scatter(we, pine, 26, 22)
-    scatter(we, mountain, 4, 30)
-    scatter(na, cactus, 20, 22)
-    scatter(np_, cactus, 8, 22)
-    scatter(np_, adobe, 4, 30)
+    scatter(na, mesa, 5, 26, band=(50, 66), x_min=270)
+    scatter(na, mesa, 2, 26)
+    scatter(na, cactus, 18, 22)
+    scatter(np_, adobe, 4, 28, band=(50, 66), x_min=170)
+    scatter(np_, cactus, 14, 22)
+    for y, x, size, fn in sorted(scenery, key=lambda t: t[0]):
+        fn(x, y, size)
 
     if anywhere:                                                            # checks that can happen anywhere
         x0, y0, x1, y1 = anywhere
@@ -541,7 +756,7 @@ def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhe
         d.text((box[0] + 24, box[1] + 12), region, fill=(70, 36, 20, 255), font=big)
 
     # compass rose
-    cx, cy, r = 1090, 310, 52
+    cx, cy, r = compass or (1090, 310, 52)
     d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(84, 52, 30, 255), width=3)
     for k, a in enumerate(range(0, 360, 45)):
         rr = r if k % 2 == 0 else r * 0.6
@@ -553,15 +768,15 @@ def draw_map(path, boxes, W=1200, H=800, seed=7, labels=None, keepout=(), anywhe
     d.text((cx - 9, cy - r - 36), "N", fill=(84, 52, 30, 255), font=ImageFont.truetype(FONT, 26))
 
     # title ribbon
-    title = ImageFont.truetype(FONT, 40)
-    sub = ImageFont.truetype(FONT, 24)
-    tx0, ty0, tx1, ty1 = 610, 70, 1160, 190
+    title = ImageFont.truetype(FONT, 36)
+    sub = ImageFont.truetype(FONT, 22)
+    tx0, ty0, tx1, ty1 = title_box or (610, 70, 1160, 190)
     d.polygon([(tx0 - 30, ty0 + 20), (tx0, ty0 + 20), (tx0, ty1 - 20), (tx0 - 30, ty1 - 20), (tx0 - 12, (ty0 + ty1) / 2)],
               fill=(120, 26, 22, 255))
     d.polygon([(tx1 + 30, ty0 + 20), (tx1, ty0 + 20), (tx1, ty1 - 20), (tx1 + 30, ty1 - 20), (tx1 + 12, (ty0 + ty1) / 2)],
               fill=(120, 26, 22, 255))
     d.rounded_rectangle((tx0, ty0, tx1, ty1), 10, fill=(170, 36, 30, 255), outline=(84, 20, 16, 255), width=4)
-    for text, font, yy in (("RED DEAD REDEMPTION", title, ty0 + 18), ("~ Archipelago ~", sub, ty0 + 72)):
+    for text, font, yy in (("RED DEAD REDEMPTION", title, ty0 + 14), ("~ Archipelago ~", sub, ty0 + 62)):
         w = d.textlength(text, font=font)
         d.text(((tx0 + tx1 - w) / 2, yy), text, fill=(250, 238, 210, 255), font=font)
     img.convert("RGB").save(path)

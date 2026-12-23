@@ -1,6 +1,8 @@
 #include <cstring>
 #include <pch.h>
+#include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -12,7 +14,7 @@
 #include <vector>
 #include <filesystem>
 
-// RDR-AP: RedHook plugin for the Red Dead Redemption (PC) Archipelago randomizer. v7.0, Beta 3.0.
+// RDR-AP: RedHook plugin for the Red Dead Redemption (PC) Archipelago randomizer. v8.2, Beta 4.2.
 //
 // The plugin and the Archipelago client talk through plain files in the game folder:
 //   rdr1_ap_items.txt                    written by the client: seed, options, F9 tally lines, every received item
@@ -23,15 +25,16 @@
 //   rdr1_ap_test.log                     the log (attach it to bug reports)
 //
 // What it does: applies received items (weapons, Progressive Dead Eye, outfits, cash, fame/honor, consumables, traps),
-// detects checks (story missions, stranger stories, gang kills, hideouts, hat tricks, minigame wins, bounties, shop
-// purchases), enforces the item rules (weapons and outfits that were not received are taken away, horse deeds and found
-// items are blocked in shops) and shows the pop-ups and the F9 tally.
+// detects checks (story missions, stranger stories, gang kills, hideouts, hat tricks, minigame wins, bounties, fame and
+// honor ranks, shop purchases), enforces the item rules (weapons and outfits that were not received are taken away, horse
+// deeds and found items are blocked in shops), locks gated missions (Landon until Dead Eye 3; Seth until the Seth Missions
+// Gate in a New Austin Only run) and shows the pop-ups and the F9 tally.
 //
 // Keys: F9 = Archipelago tally (30 s, F9 again closes it). F7 / End are test keys (position, stat snapshot).
 //
 // Player-facing commands (rdr1_ap_in.txt, one per line): sendcheck <location>, tallycolor 0|1, verbose 0|1.
-// Everything else in the command list below (weapon, spawn, statdump, outfitgive, herbert, ...) is a test command from the
-// development builds; it is kept for testing and will be hidden in release builds (Beta 3 plan).
+// Everything else in the command list below (weapon, spawn, statdump, outfitgive, apitem, ...) is a test command from the
+// development builds; it is kept for testing and will be hidden in Release 1.0.
 //
 // History: v4-v5 were the feasibility test plugin (kill/hit watcher, stat scans, shop probes, mission recorder); v6 is the
 // randomizer. Decisions and test results are kept as "vX.Y:" comments next to the code they explain.
@@ -169,12 +172,15 @@ static int g_weaponIndex = 0;
 // Weapons the (future) client gave us, weapons that showed up some other way (mission rewards, pickups), and
 // the guns the player owned last time we looked.
 static std::set<int> g_apGranted;
+static std::set<int> g_strayLocked;   // v8.5: guns taken away this session (their lock is undone at every load)
 static std::string g_lastMissionScript;   // script of the story mission in progress ("" = free roam)
 static bool g_apMode = false;            // v5.21: true once the client has written an items file for a seed ("apmode 1" for tests)
 static int g_gangKillChecks = 10;    // v6.3: from the YAML via the client ("option gang_kill_checks N"): checks per gang
 static int g_hatTrickChecks = 15;    // v6.3: "option hat_tricks N"
 static int g_minigameWins = 5;       // v6.4: "option minigame_wins N": win checks per minigame in this seed
 static int g_bountyChecks = 20;      // v6.4: "option bounty_checks N"
+static bool g_bountyLicenseOn = false;        // v8.3: "option bounty_license on|off": this seed has the Bounty License item
+static bool g_bountyLicenseReceived = false;  // the "Bounty License" item is in the client's item list
 static bool g_fameRanks = false;     // v7.0: "option fame_ranks on|off"
 static int g_honorRanks = 0;         // v7.0: "option honor_ranks off|good|bad" -> 0 / 1 / 2
 static bool g_vanillaWeapons = false;    // v5.21: option weapon_mode vanilla: weapons are not items, nothing is taken away
@@ -188,10 +194,30 @@ static bool g_ownedKnown = false;
 static std::deque<std::string> g_recentLog;
 static bool g_consoleMirror = false;   // "ui console 1": also print every log line into the F8 console (CORE::_LOG_MESSAGE)
 
+// v8.0: the log and the objectives CSV were never trimmed. Once one is over 3 MB it becomes "<name>.old" (replacing the last
+// .old) when the plugin starts, so there is always recent history for a bug report and the files stay small.
+static bool RotateIfLarge(const char* _Path)
+{
+	std::ifstream in(_Path, std::ios::binary | std::ios::ate);
+
+	if (!in || (long long)in.tellg() < 3LL * 1024 * 1024) { return false; }
+
+	in.close();
+
+	std::string old = std::string(_Path) + ".old";
+
+	std::remove(old.c_str());
+
+	return std::rename(_Path, old.c_str()) == 0;
+}
+
 static void Log(const std::string& _Line)
 {
 	// v5.20k: keep the log stream open (was reopened on every line) and flush every line so a crash loses nothing.
+	static bool rotated = RotateIfLarge(LOG_PATH) | RotateIfLarge("rdr1_ap_objectives.csv");
 	static std::ofstream file(LOG_PATH, std::ios::app);
+
+	(void)rotated;
 
 	file << GetTickCount64() << " " << _Line << std::endl;
 
@@ -672,16 +698,6 @@ static int NameHash(const std::string& _Name)
 	return (int)hash;
 }
 
-static int ItemCrcFromText(const std::string& _Text)
-{
-	if (_Text.rfind("0x", 0) == 0 || (!_Text.empty() && _Text.find_first_not_of("0123456789") == std::string::npos))
-	{
-		return (int)std::strtoul(_Text.c_str(), nullptr, 0);
-	}
-
-	return NameHash(_Text);
-}
-
 // v5.20k: the decompiled scripts show HAS_ITEM("HONOR_ROSARY", actor) and DELETE_ITEM("HONOR_ROSARY", actor, 0): the item NAME comes
 // first and the actor second. The old hash-first wrappers read garbage and crashed the game, so these call the natives directly.
 static int ItemHasByName(const char* _Name, Actor _Actor)
@@ -1034,7 +1050,10 @@ static void WeaponLockCommand(const std::string& _Args)
 // v5.14: takes one weapon away and puts it back in the "never received" state: deleted from the inventory, locked again
 // (so gun shops block it like any weapon that has not been received yet), and forgotten by the AP-granted list and the
 // stray-weapon list. Returns true if the weapon was owned before.
-static bool RemoveWeaponByIndex(int _Index)
+// v8.5: no lock any more (except the excluded Short Bow): the lock is world wide, a locked gun is given to no one, and mission
+// enemies spawned unarmed (Dec 19 playtest). Shops do not use it (a locked Buffalo Rifle still showed on the shelf); shop checks
+// are blocked by the shop code. The gun is remembered so the next load undoes any lock an older build left on it.
+static bool RemoveWeaponByIndex(int _Index, bool _Lock = false)
 {
 	Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
 
@@ -1047,7 +1066,8 @@ static bool RemoveWeaponByIndex(int _Index)
 		INVENTORY::DELETE_WEAPON_FROM_ACTOR(player, entry.id);
 	}
 
-	WEAPON::SET_WEAPONENUM_LOCKED(entry.id, true);
+	if (_Lock) { WEAPON::SET_WEAPONENUM_LOCKED(entry.id, true); }
+	else { g_strayLocked.insert((int)entry.id); }
 
 	g_apGranted.erase((int)entry.id);
 	g_pendingReclaim.erase((int)entry.id);
@@ -1221,14 +1241,14 @@ struct AnimalEntry
 static const AnimalEntry ANIMALS[] =
 {
 	{ "cougar",  "Cougar",       ACTOR_ANIMAL_NOR_Cougar,        SPECIES_COUGAR, true,  3 },
-	{ "bear",    "Black Bear",   ACTOR_ANIMAL_NOR_Bear,          SPECIES_BEAR,   true,  2 },
+	{ "bear",    "Black Bear",   ACTOR_ANIMAL_NOR_Bear,          SPECIES_BEAR,   true,  0 },   // Release 1.0: off at random (author)
 	{ "grizzly", "Grizzly Bear", ACTOR_ANIMAL_NOR_GrizzlyBear,   SPECIES_BEAR,   true,  2 },
 	{ "wolf",    "Wolf",         ACTOR_ANIMAL_NOR_Wolf,          SPECIES_WOLF,   true,  0 },   // v6.5c: weight 0 = never picked at
 	{ "coyote",  "Coyote",       ACTOR_ANIMAL_Coyote,            SPECIES_COYOTE, true,  0 },   // random (tester), still spawnable by
 	{ "boar",    "Wild Boar",    ACTOR_ANIMAL_NOR_WildBoar,      SPECIES_BOAR,   true,  0 },   // name ("spawn wolf")
-	{ "bobcat",  "Bobcat",       ACTOR_ANIMAL_MEX_BobCat,        SPECIES_BOBCAT, true,  2 },
-	{ "snake",   "Snake",        ACTOR_ANIMAL_Snake,             SPECIES_SNAKE,  true,  1 },
-	{ "rabbit",  "Rabbit",       ACTOR_ANIMAL_Rabbit02,          SPECIES_RABBIT, false, 1 },   // the rare joke ambush
+	{ "bobcat",  "Bobcat",       ACTOR_ANIMAL_MEX_BobCat,        SPECIES_BOBCAT, true,  0 },   // Release 1.0: off at random
+	{ "snake",   "Snake",        ACTOR_ANIMAL_Snake,             SPECIES_SNAKE,  true,  0 },   // Release 1.0: off at random
+	{ "rabbit",  "Rabbit",       ACTOR_ANIMAL_Rabbit02,          SPECIES_RABBIT, false, 0 },   // Release 1.0: off at random (was the rare joke ambush)
 };
 
 static const int ANIMAL_COUNT = (int)(sizeof(ANIMALS) / sizeof(ANIMALS[0]));
@@ -1801,7 +1821,7 @@ static std::map<int, ActorMemo> g_actorMemo;
 // An actor that is dead (at that moment, or still dead a moment later) = failure.
 static ULONGLONG g_lastShotMs = 0;
 static const ULONGLONG HAT_FIRED_WINDOW_MS = 1500;
-static const ULONGLONG HAT_CONFIRM_MS = 1500;
+static const ULONGLONG HAT_CONFIRM_MS = 850;   // v8.0: was 1500 (tester)
 
 struct HatCandidate
 {
@@ -2568,26 +2588,17 @@ static void StatFind(double _Target)
 //
 // rdr1_ap_objectives.csv  every objective-hash change, every game popup (stat message) and every label you set.
 //                         Lines look like: time_ms,event,value,x,y,z,label
-// rdr1_ap_missions.txt    OPTIONAL table, one line per mission:  Mission Name=<final objective hash>
-//                         When that hash shows up and a game popup follows within 3 minutes, the log gets
-//                         "MISSION COMPLETE (prototype): <name>".
 // Input-file commands:    mission <name>        label what you are about to do (written to the CSV)
 //                         missionend passed|failed   close the label
-//                         loadmissions          re-read rdr1_ap_missions.txt
 // ---------------------------------------------------------------------------------------------
 
 static const char* OBJECTIVES_PATH = "rdr1_ap_objectives.csv";
-static const char* MISSIONS_PATH = "rdr1_ap_missions.txt";
 
 static std::string g_missionLabel;
-static std::map<long long, std::string> g_missionTable;
 static long long g_prevObjectiveHash = 0;
 static bool g_objectiveHashKnown = false;
 static int g_prevPopup = 0;
-static ULONGLONG g_finalSeenAt = 0;
-static int g_freeRoamHash = 0;                       // v5.20m: journal objective hash left behind by the last completed mission = free roam
 static std::map<int, ULONGLONG> g_strayDue;          // v5.20m: stray weapon id -> tick when a free roam pickup is taken away (5 s)
-static std::string g_finalSeenName;
 
 static void CsvLine(const std::string& _Event, const std::string& _Value)
 {
@@ -2596,35 +2607,6 @@ static void CsvLine(const std::string& _Event, const std::string& _Value)
 	std::ofstream file(OBJECTIVES_PATH, std::ios::app);
 
 	file << GetTickCount64() << "," << _Event << "," << _Value << "," << p.x << "," << p.y << "," << p.z << "," << g_missionLabel << "\n";
-}
-
-static void LoadMissionTable()
-{
-	g_missionTable.clear();
-
-	std::ifstream in(MISSIONS_PATH);
-
-	std::string line;
-
-	while (std::getline(in, line))
-	{
-		size_t eq = line.find_last_of('=');
-
-		if (eq == std::string::npos)
-		{
-			continue;
-		}
-
-		std::string name = Trim(line.substr(0, eq));
-		std::string hash = Trim(line.substr(eq + 1));
-
-		if (!name.empty() && !hash.empty())
-		{
-			g_missionTable[std::atoll(hash.c_str())] = name;
-		}
-	}
-
-	Log("mission table: " + std::to_string(g_missionTable.size()) + " entries loaded");
 }
 
 static void ReclaimWeapons(const char* _Reason);
@@ -2685,13 +2667,11 @@ static void JournalDump()
 	Say("Journal dump written to the log");
 }
 
-static ULONGLONG g_cutEndAt = 0;
-static long long g_cutEndHash = 0;
 
 static bool g_prevCutscene = false;
 static bool g_cutsceneKnown = false;
 
-static void WatchMissionSignals(ULONGLONG _Now)
+static void WatchMissionSignals(ULONGLONG)
 {
 	long long hash = JOURNAL::GET_LAST_NOTE_OBJECTIVE();
 
@@ -2707,16 +2687,6 @@ static void WatchMissionSignals(ULONGLONG _Now)
 		CsvLine("objective", std::to_string(hash));
 
 		JournalProbe("objective");
-
-		auto it = g_missionTable.find(hash);
-
-		if (it != g_missionTable.end())
-		{
-			g_finalSeenAt = _Now;
-			g_finalSeenName = it->second;
-
-			Log("mission table: final objective of '" + it->second + "' seen, waiting for the completion popup");
-		}
 	}
 
 	bool cutscene = CUTSCENE::CUTSCENE_MANAGER_IS_CUTSCENE_PLAYING() != 0;
@@ -2732,28 +2702,7 @@ static void WatchMissionSignals(ULONGLONG _Now)
 
 		CsvLine(cutscene ? "cutscene_start" : "cutscene_end", std::to_string(g_prevObjectiveHash));
 
-		if (!cutscene)
-		{
-			g_cutEndAt = _Now;
-			g_cutEndHash = g_prevObjectiveHash;
-
-			JournalProbe("cutscene end");
-
-			// v5.17: the story missions end with a cutscene, not a popup. Final objective seen + cutscene end = complete.
-			if (g_finalSeenAt != 0 && _Now < g_finalSeenAt + 180000)
-			{
-				Log("MISSION COMPLETE (prototype, cutscene): " + g_finalSeenName);
-
-				g_freeRoamHash = (int)JOURNAL::GET_LAST_NOTE_OBJECTIVE();
-
-				Log("legacy completion rule agrees: " + g_finalSeenName);   // v5.21: checks come from MissionTrackerTick now
-
-				ReclaimWeapons("mission complete");
-
-
-				g_finalSeenAt = 0;
-			}
-		}
+		if (!cutscene) { JournalProbe("cutscene end"); }
 	}
 
 	int popup = HUD::IS_STAT_MESSAGE_SHOWING();
@@ -2763,47 +2712,12 @@ static void WatchMissionSignals(ULONGLONG _Now)
 		g_prevPopup = popup;
 
 		CsvLine(popup ? "popup_on" : "popup_off", std::to_string(popup));
-
-		// v5.20k: learning mode. A popup within 30 s of a cutscene end, with the objective hash unchanged since, and no known final
-		// objective pending, is probably the completion of a mission this table does not know yet.
-		if (popup && g_finalSeenAt == 0 && g_cutEndAt != 0 && _Now < g_cutEndAt + 30000 && g_prevObjectiveHash == g_cutEndHash
-			&& g_missionTable.find(g_prevObjectiveHash) == g_missionTable.end())
-		{
-			Log("MISSION CANDIDATE: final objective hash " + std::to_string(g_prevObjectiveHash)
-				+ "  (add  <Mission Name>=" + std::to_string(g_prevObjectiveHash) + "  to rdr1_ap_missions.txt)");
-
-			CsvLine("mission_candidate", std::to_string(g_prevObjectiveHash));
-
-
-			g_cutEndAt = 0;
-		}
-
-		if (popup && g_finalSeenAt != 0)
-		{
-			if (_Now < g_finalSeenAt + 180000)
-			{
-				Log("MISSION COMPLETE (prototype): " + g_finalSeenName);
-
-				g_freeRoamHash = (int)JOURNAL::GET_LAST_NOTE_OBJECTIVE();
-
-				Log("legacy completion rule agrees: " + g_finalSeenName);   // v5.21: checks come from MissionTrackerTick now
-
-				ReclaimWeapons("mission complete");
-
-			}
-
-			g_finalSeenAt = 0;
-		}
 	}
 }
 
 static void MissionCommand(const std::string& _Command)
 {
-	if (_Command == "loadmissions")
-	{
-		LoadMissionTable();
-	}
-	else if (_Command.rfind("missionend", 0) == 0)
+	if (_Command.rfind("missionend", 0) == 0)
 	{
 		std::string result = Trim(_Command.substr(10));
 
@@ -2850,7 +2764,6 @@ static bool IsGun(WeaponModel _Weapon)
 }
 
 static void ShopWeaponBought(int _WeaponId);
-static void ShopWeaponBought2(int _WeaponId);
 
 static void WeaponWatch()
 {
@@ -2874,7 +2787,7 @@ static void WeaponWatch()
 		{
 			Log("excluded weapon: Short Bow found, removing it");
 
-			RemoveWeaponByIndex(bow);
+			RemoveWeaponByIndex(bow, true);   // Undead Nightmare content: stays locked
 		}
 	}
 
@@ -2923,7 +2836,7 @@ static void WeaponWatch()
 
 			Log("weapon gained outside AP: id=" + std::to_string(id) + " (marked, will be removed after the mission). objective_hash=" + std::to_string(JOURNAL::GET_LAST_NOTE_OBJECTIVE()));
 
-			ShopWeaponBought2(id);
+			ShopWeaponBought(id);
 
 			// v5.20m: every stray gun is taken away 5 s after it appears, in free roam and in missions alike
 			// (thrown weapons such as dynamite are not guns and are never marked).
@@ -2955,7 +2868,9 @@ static void WeaponWatch()
 			{
 				INVENTORY::DELETE_WEAPON_FROM_ACTOR(player, weapon);
 
-				WEAPON::SET_WEAPONENUM_LOCKED(weapon, true);
+				// v8.5: no longer locked. The lock is the game's own "gun unlocked" flag and it is world wide: tester's
+				// Justice in Pike's Basin had every Bollard gang member unarmed after the Cattleman and Carbine were locked here.
+				g_strayLocked.insert(id);
 
 				Log(std::string("stray gun removed: ") + WeaponLabel(weapon) + ", still_owned=" + std::to_string(INVENTORY::ACTOR_HAS_WEAPON(player, weapon)));
 
@@ -3002,7 +2917,7 @@ static void ReclaimWeapons(const char* _Reason)
 		{
 			INVENTORY::DELETE_WEAPON_FROM_ACTOR(player, weapon);
 
-			WEAPON::SET_WEAPONENUM_LOCKED(weapon, true);
+			g_strayLocked.insert(id);   // v8.5: not locked any more, see the stray gun code
 
 			Log(std::string("reclaim: removed ") + WeaponLabel(weapon) + " (" + _Reason + "), still_owned=" + std::to_string(INVENTORY::ACTOR_HAS_WEAPON(player, weapon)));
 		}
@@ -3151,45 +3066,12 @@ static void ShopWatchTick()
 	g_shopSnapshotValid = true;
 }
 
-// v5.15: shop rules. Each gear/weapon slot in a shop is an Archipelago location. Nothing is blocked (a blocked item cannot
-// be bought, so it could never send a check); instead the item is made buyable, buying it sends the check, and a bought
-// weapon is taken away again unless Archipelago already gave it. Consumables are never touched. Slots are found by
-// their (unique) price because handles reshuffle; the shop itself is recognised by a consumable that is always there.
-struct ShopRule
-{
-	int shop;               // 0 = Armadillo gun shop, 1 = Armadillo general store
-	int origPrice;          // price the game uses
-	int newPrice;           // unique price we set (same as origPrice unless two slots collide)
-	const char* weapon;     // weapon name, or nullptr for gear (gear is not taken away yet)
-	const char* location;   // Archipelago location name
-	int handle = -1;        // v5.20m: fixed shop slot (from shopdump) when known; -1 = find the slot by price
-	const char* town = "armadillo";   // v5.22: district name (CORE::GET_DISTRICTS_NAME) must contain this
-};
-
-static const ShopRule SHOP_RULES[] =
-{
-	{ 0, 125, 125, nullptr,                 "Armadillo Gun Shop - Bandolier" },
-	{ 0, 100, 100, "Volcanic Pistol",       "Armadillo Gun Shop - Volcanic Pistol" },
-	{ 0, 350, 350, "Winchester Repeater",   "Armadillo Gun Shop - Winchester Repeater" },
-	{ 0, 475, 475, "Buffalo Rifle",         "Armadillo Gun Shop - Buffalo Rifle" },
-	{ 0, 150, 150, "Double Barrel Shotgun", "Armadillo Gun Shop - Double Barrel Shotgun" },
-	{ 1,  25,  25, nullptr,                 "Armadillo General Store - Rabbit's Foot", 0 },
-	{ 1, 175, 175, nullptr,                 "Armadillo General Store - Improved Campsite", 1 },
-	{ 1,  25,  25, nullptr,                 "Armadillo General Store - Survivalist Map", 2 },
-	{ 1,  30,  30, nullptr,                 "Armadillo General Store - Chola Springs Map", 3 },
-	{ 1,  40,  40, nullptr,                 "Armadillo General Store - Gaptooth Ridge Map", 4 },
-};
-
-static const int SHOP_RULE_COUNT = (int)(sizeof(SHOP_RULES) / sizeof(SHOP_RULES[0]));
-#define SHOP_DONE_PATH (ApFile("rdr1_ap_shopdone.txt").c_str())
+// v5.15 (now v5.23 ShopTick): each gear/weapon/map/tailor item in a shop is an Archipelago location. Nothing is blocked
+// that has not been found (a blocked item could never send its check); buying it sends the check, and a bought weapon is
+// taken away again unless Archipelago already gave it. Consumables are never touched.
 #define OUTBOX_PATH (ApFile("rdr1_ap_outbox.txt").c_str())
 
 static bool g_shopRules = false;
-static bool g_shopDoneLoaded = false;
-static std::set<int> g_shopDone;                    // rule indices already bought (check sent)
-static int g_shopActive = -1;                       // shop currently recognised, -1 = none
-static bool g_shopSeen[SHOP_RULE_COUNT];            // rule slot visible on the previous tick
-static int g_shopMissing[SHOP_RULE_COUNT];          // consecutive ticks a seen slot has been missing
 static std::vector<std::pair<ULONGLONG, int>> g_shopRemovals;   // (time, weapon index) removal attempts for bought weapons
 
 // v5.21 alpha: every location is written to the outbox once. Repeats (mission replays, reloads) are logged but not resent, and
@@ -3436,14 +3318,12 @@ static void SyncTick(ULONGLONG _Now)
 
 		g_syncAt = 0;
 	}
-	else if (_Now > g_syncGiveUp)
-	{
-		Log("sync: gave up waiting for a safe moment");
-
-		g_syncAt = 0;
-	}
 	else
 	{
+		// v8.2 (tester): the sync used to give up after 90 s. The opening of a new game (Blackwater, the train) is longer than
+		// that, so the starting gun and every gun received so far only turned up after the next load. It now keeps waiting.
+		if (g_syncGiveUp != 0 && _Now > g_syncGiveUp) { Log("sync: still waiting for a safe moment"); g_syncGiveUp = 0; }
+
 		g_syncAt = _Now + 1000;
 	}
 }
@@ -3904,13 +3784,13 @@ static void StampedeCommand(const std::string& _Args)
 
 	int made = 0;
 
-	// v6.5c: the herd starts together 35-45 m away on one side and charges at John (tester: spawn further away, aimed at the
-	// player; before it appeared all around him at 4-7 m). The start is a spot John walked over if there is one that far.
+	// v6.5c: the herd starts together on one side and charges at John (before it appeared all around him at 4-7 m). v7.1
+	// (tester): 35-45 m was too far, now about 20 m (16-25). The start is a spot John walked over if there is one that far.
 	float angle = (float)(std::rand() % 628) / 100.0f;
 	float cx, cy, cz;
 
-	Around(position, angle, 40.0f, cx, cy, cz);
-	GroundSpot(position, 32.0f, 50.0f, cx, cy, cz, 12.0f);
+	Around(position, angle, 20.0f, cx, cy, cz);
+	GroundSpot(position, 16.0f, 25.0f, cx, cy, cz, 12.0f);
 
 	float hx = position.x - cx, hz = position.z - cz, len = std::sqrt(hx * hx + hz * hz);
 
@@ -4104,19 +3984,20 @@ static void ModelProbeCommand(const std::string& _Args)
 
 static ULONGLONG g_passoutUntil = 0;
 
-static void LandonLockTick(ULONGLONG _Now);
+static void StoryLocksTick(ULONGLONG _Now);
 
 // v7.0: fame and honor rank checks. Reaching a title sends "Fame Rank: <title>" / "Honor Rank: <title>". Cut-offs: Greenhorn 1000,
-// Buckaroo 2000, Mercenary 4000, Honest Joe 1500, Peacemaker 2500 seen in play (2026-11-05); the rest follow the same pattern
-// (fame doubles, capped at 10000 by the game; honor steps 1000 from 1500, capped at +-5000). A reload can't send one twice.
+// Buckaroo 2000, Mercenary 4000 seen in play (2026-11-05); Honest Joe at exactly 1000 (2026-11-07: 880 -> 1080, the 1500 guess
+// was wrong). Honor now follows the fame pattern, 1000 / 2000 / 4000 (outlaw mirrored); fame doubles, capped at 10000 by the
+// game. A reload can't send one twice.
 static void RankTick()
 {
 	if (!g_apMode || (!g_fameRanks && g_honorRanks == 0)) { return; }
 
 	struct Rank { const char* name; float cut; };
 	static const Rank FAME[] = { { "Greenhorn", 1000 }, { "Buckaroo", 2000 }, { "Mercenary", 4000 }, { "Gunslinger", 8000 }, { "Legend", 10000 } };
-	static const Rank GOOD[] = { { "Honest Joe", 1500 }, { "Peacemaker", 2500 }, { "Hero", 3500 } };
-	static const Rank BAD[] = { { "Rustler", -1500 }, { "Road Agent", -2500 }, { "Desperado", -3500 } };
+	static const Rank GOOD[] = { { "Honest Joe", 1000 }, { "Peacemaker", 2000 }, { "Hero", 4000 } };
+	static const Rank BAD[] = { { "Rustler", -1000 }, { "Road Agent", -2000 }, { "Desperado", -4000 } };
 
 	float fame = StatGet(3), honor = StatGet(1);
 
@@ -4203,7 +4084,7 @@ static void MoreTrapsTick(ULONGLONG _Now)
 
 	LightningTick(_Now);
 	DuelTick(_Now);
-	LandonLockTick(_Now);
+	StoryLocksTick(_Now);
 	RankTick();
 
 	if (g_stormUntil != 0 && _Now >= g_stormUntil)
@@ -4229,86 +4110,6 @@ static void MoreTrapsTick(ULONGLONG _Now)
 
 		g_herd.clear();
 	}
-}
-
-// v5.19: a weapon slot is not removed from the shelf when bought (the first test saw the weapon appear but the slot stay), so
-// a weapon that shows up while a recognised shop is open is the purchase signal for its slot.
-static std::string g_shopTown;   // v5.22: lower-case district name read when a shop was recognised
-
-static bool RuleTownMatches(const ShopRule& _Rule)
-{
-	// the district must name the rule's town; if it names no town we know (e.g. a region name), Armadillo rules still apply
-	static const char* OTHER_TOWNS[] = { "thieves", "blackwater", "chuparosa", "escalera", "casa", "manzanita", "tumbleweed",
-		"presidio", "torquemada", "plainview", "rathskeller", "beecher", "macfarlane", "agave", "coot" };
-
-	if (g_shopTown.find(_Rule.town) != std::string::npos) { return true; }
-
-	if (std::string(_Rule.town) != "armadillo") { return false; }
-
-	for (const char* t : OTHER_TOWNS) { if (g_shopTown.find(t) != std::string::npos) { return false; } }
-
-	return true;
-}
-
-static void ShopWeaponBought(int _WeaponId)
-{
-	if (!g_shopRules || g_shopActive < 0)
-	{
-		return;
-	}
-
-	for (int r = 0; r < SHOP_RULE_COUNT; r++)
-	{
-		const ShopRule& rule = SHOP_RULES[r];
-
-		if (rule.shop != g_shopActive || !RuleTownMatches(rule) || rule.weapon == nullptr || g_shopDone.count(r))
-		{
-			continue;
-		}
-
-		int index = FindWeaponIndex(rule.weapon);
-
-		if (index < 0 || (int)TEST_WEAPONS[index].id != _WeaponId)
-		{
-			continue;
-		}
-
-		g_shopDone.insert(r);
-
-		{
-			std::ofstream out(SHOP_DONE_PATH, std::ios::app);
-
-			out << r << "\n";
-		}
-
-		SendCheck(rule.location);
-
-		if (!g_apGranted.count(_WeaponId) && !g_vanillaWeapons)
-		{
-			g_shopRemovals.push_back({ GetTickCount64() + 1500, index });
-			g_shopRemovals.push_back({ GetTickCount64() + 4000, index });
-
-			Log(std::string("shoprules: bought ") + rule.weapon + " will be removed again (not received from Archipelago)");
-		}
-
-		return;
-	}
-}
-
-static void LoadShopDone()
-{
-	g_shopDoneLoaded = true;
-
-	std::ifstream in(SHOP_DONE_PATH);
-
-	int index;
-
-	while (in >> index)
-	{
-		g_shopDone.insert(index);
-	}
-
-	Log("shoprules: " + std::to_string(g_shopDone.size()) + " slots already bought (from " + std::string(SHOP_DONE_PATH) + ")");
 }
 
 static std::set<std::string> g_apGearGranted;                       // v5.20m: gear names given through Archipelago (never removed)
@@ -4695,6 +4496,25 @@ static void BountyTick()
 		return;
 	}
 
+	// v8.3 Bounty License: without it a turned-in bounty is not sent. It is not lost either: the count is left where it was,
+	// so every bounty finished in the meantime is sent the moment the license arrives.
+	if (value > high && g_bountyLicenseOn && !g_bountyLicenseReceived)
+	{
+		static long long s_reminded = -1;
+
+		if (s_reminded != value)
+		{
+			s_reminded = value;
+
+			Log("bounties: " + std::to_string(value - high) + " turned in without the Bounty License, held until it arrives");
+
+			ApBig("Bounty License needed", "This bounty's check is held until you receive it");
+			ApSound("HUD_FAILED_DELAY_MASTER");
+		}
+
+		return;
+	}
+
 	if (value > high)
 	{
 		for (long long n = high + 1; n <= value; n++)
@@ -4857,7 +4677,7 @@ static bool IsHorseDeedPrice(int _Price)
 }
 
 // Score every store against the prices on the shelf; the best match (most of its prices present) is the open shop.
-static int IdentifyStore(const int* _Price, const int* _Qty, float& _ScaleOut)
+static int IdentifyStore(const int* _Price, float& _ScaleOut)
 {
 	std::multiset<int> shelf;
 
@@ -4894,8 +4714,63 @@ static int IdentifyStore(const int* _Price, const int* _Qty, float& _ScaleOut)
 	return bestScore >= 0.5 ? best : -1;
 }
 
-static void ShopTick2()
+// v7.3: the last drop in cash (a purchase). A gun only counts as bought in a shop if the cash fell by its price just before:
+// a Volcanic Pistol picked up at Twin Rocks was taken as bought, because the Armadillo gunsmith's shelf was still the last one read.
+static int g_lastSpend = 0;
+static ULONGLONG g_lastSpendAt = 0;
+static int g_shopGunPending = -1;          // a gun that showed up while a shop was open, waiting for the cash to match
+static ULONGLONG g_shopGunPendingAt = 0;
+
+static void MoneyWatch()
 {
+	static int s_prev = -1;
+	int now = (int)std::lround(StatGet(0));
+
+	if (s_prev >= 0 && now < s_prev)
+	{
+		g_lastSpend = s_prev - now;
+		g_lastSpendAt = GetTickCount64();
+	}
+
+	s_prev = now;
+}
+
+static void ShopGunCheck(bool _Final);
+
+// v8.0: a gun you already own shows "MAX" in the shop and can't be bought (tester: Springfield Rifle, received from Archipelago
+// before its shop check was done), so that shop check could never be done. Receiving the gun from Archipelago now sends its
+// shop check too (tester's call). Runs with the shop watch, so guns received before this version are covered as well.
+static void ShopChecksForReceivedGuns()
+{
+	if (g_vanillaWeapons || g_apGranted.empty()) { return; }
+
+	for (const StoreDef& store : STORES)
+	{
+		for (const StoreItem& item : store.items)
+		{
+			if (item.weapon == nullptr) { continue; }
+
+			std::string location = std::string("Shop - ") + item.name;
+
+			if (g_sentChecks.count(location)) { continue; }
+
+			int index = FindWeaponIndex(item.weapon);
+
+			if (index < 0 || !g_apGranted.count((int)TEST_WEAPONS[index].id)) { continue; }
+
+			Log("shop: " + std::string(item.name) + " was received from Archipelago, so its shop check is sent (it can't be bought once owned)");
+
+			SendCheck(location);
+		}
+	}
+}
+
+static void ShopTick()
+{
+	MoneyWatch();
+
+	if (g_shopGunPending >= 0) { ShopGunCheck(GetTickCount64() > g_shopGunPendingAt + 4000); }
+
 	int priceAt[SHOP_WATCH_HANDLES];
 	int qtyAt[SHOP_WATCH_HANDLES];
 
@@ -4906,7 +4781,7 @@ static void ShopTick2()
 	}
 
 	float scale = 1.0f;
-	int store = IdentifyStore(priceAt, qtyAt, scale);
+	int store = IdentifyStore(priceAt, scale);
 
 	if (store != g_store)
 	{
@@ -4923,36 +4798,6 @@ static void ShopTick2()
 		const char* district = CORE::GET_DISTRICTS_NAME();
 
 		Log(std::string("SHOP: ") + (store >= 0 ? STORES[store].store : "none") + " x" + std::to_string(scale) + " (district '" + (district ? district : "") + "') shelf:" + shelf);
-
-		// v5.23: the Armadillo shopkeeper IS Herbert Moon: remember his real model for the Herbert Moon trap
-		if (store >= 0 && std::string(STORES[store].store) == "Armadillo General Store")
-		{
-			Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
-			Vector3 me = ACTOR::GET_POSITION(player);
-			int count = REDHOOK::WORLD_GET_ALL_ACTORS(g_actorBuffer);
-			float best = 8.0f;
-			int model = -1;
-
-			for (int i = 0; i < count && i < MAX_ACTORS; i++)
-			{
-				Actor a = g_actorBuffer[i];
-
-				if (a == player || !ENTITY::IS_ACTOR_VALID(a) || HEALTH::IS_ACTOR_DEAD(a) || AI_ANIMAL::ANIMAL_ACTOR_GET_SPECIES(a) != -1) { continue; }
-
-				float d = Distance(ACTOR::GET_POSITION(a), me);
-
-				if (d < best) { best = d; model = (int)OBJECT::GET_ACTOR_ENUM(a); }
-			}
-
-			if (model > 0)
-			{
-				std::ofstream out("rdr1_ap_herbert.txt", std::ios::trunc);
-
-				out << model << "\n";
-
-				Log("herbert: shopkeeper model " + std::to_string(model) + " saved (" + std::to_string(best) + " m away)");
-			}
-		}
 
 		if (store >= 0)
 		{
@@ -4978,6 +4823,8 @@ static void ShopTick2()
 			}
 		}
 	}
+
+	ShopChecksForReceivedGuns();
 
 	if (store < 0) { return; }
 
@@ -5037,10 +4884,13 @@ static void ShopTick2()
 	}
 }
 
-// called by the weapon watch when a gun shows up
-static void ShopWeaponBought2(int _WeaponId)
+// called by the weapon watch when a gun shows up. v7.3: it only counts as bought when the cash fell by the gun's price within
+// a few seconds of it showing up (before or after); otherwise it was picked up (or given) and is left to the stray-gun rule.
+static void ShopGunCheck(bool _Final)
 {
-	if (g_store < 0) { return; }
+	if (g_shopGunPending < 0) { return; }
+
+	if (g_store < 0) { g_shopGunPending = -1; return; }
 
 	for (const StoreItem& item : STORES[g_store].items)
 	{
@@ -5048,245 +4898,53 @@ static void ShopWeaponBought2(int _WeaponId)
 
 		int index = FindWeaponIndex(item.weapon);
 
-		if (index < 0 || (int)TEST_WEAPONS[index].id != _WeaponId) { continue; }
+		if (index < 0 || (int)TEST_WEAPONS[index].id != g_shopGunPending) { continue; }
+
+		int price = Scaled(item.price, g_storeScale);
+		bool paid = g_lastSpendAt + 10000 >= g_shopGunPendingAt && std::abs(g_lastSpend - price) <= 2;
+
+		if (!paid)
+		{
+			if (_Final)
+			{
+				Log(std::string("shop: ") + item.name + " showed up but no $" + std::to_string(price) + " was spent (last spend $"
+					+ std::to_string(g_lastSpend) + "): picked up, not bought");
+
+				g_shopGunPending = -1;
+			}
+
+			return;
+		}
 
 		Log(std::string("SHOP BOUGHT: Shop - ") + item.name + " in " + STORES[g_store].store);
 
 		SendCheck(std::string("Shop - ") + item.name);
 
-		if (!g_apGranted.count(_WeaponId) && !g_vanillaWeapons)
+		if (!g_apGranted.count(g_shopGunPending) && !g_vanillaWeapons)
 		{
 			g_shopRemovals.push_back({ GetTickCount64() + 1500, index });
 			g_shopRemovals.push_back({ GetTickCount64() + 4000, index });
 		}
 
+		g_shopGunPending = -1;
+
 		return;
 	}
+
+	g_shopGunPending = -1;   // not a gun this shop sells
 }
 
-static void ShopRulesTick()
+static void ShopWeaponBought(int _WeaponId)
 {
-	if (!g_shopDoneLoaded)
-	{
-		LoadShopDone();
-	}
+	if (g_store < 0) { return; }
 
-	int priceAt[SHOP_WATCH_HANDLES];
-	int qtyAt[SHOP_WATCH_HANDLES];
+	MoneyWatch();
 
-	bool baitSeen = false;
-	bool appleSeen = false;
+	g_shopGunPending = _WeaponId;
+	g_shopGunPendingAt = GetTickCount64();
 
-	for (int i = 0; i < SHOP_WATCH_HANDLES; i++)
-	{
-		priceAt[i] = SHOP::SHOP_GET_ITEM_PURCHASE_PRICE(i);
-		qtyAt[i] = SHOP::SHOP_GET_ITEM_QUANTITY(i);
-
-		if (priceAt[i] == 15 && qtyAt[i] == 10) { baitSeen = true; }
-		if (priceAt[i] == 1 && qtyAt[i] == 5) { appleSeen = true; }
-	}
-
-	int shop = baitSeen ? 0 : (appleSeen ? 1 : -1);
-
-	{
-		// v5.22: a shop that is not recognised (no bait / apple slot) is still logged once per visit, for the other towns
-		static bool s_unknownLogged = false;
-		bool anySlot = false;
-
-		for (int i = 0; i < SHOP_WATCH_HANDLES; i++) { if (priceAt[i] > 0) { anySlot = true; } }
-
-		if (shop < 0 && anySlot && !s_unknownLogged)
-		{
-			const char* district = CORE::GET_DISTRICTS_NAME();
-			std::string shelf = "SHOP VISIT: district='" + Lower(district ? district : "") + "' type=unknown slots:";
-
-			for (int i = 0; i < SHOP_WATCH_HANDLES; i++)
-			{
-				if (priceAt[i] > 0) { shelf += " [" + std::to_string(i) + "]$" + std::to_string(priceAt[i]) + "x" + std::to_string(qtyAt[i]); }
-			}
-
-			Log(shelf);
-		}
-
-		s_unknownLogged = anySlot && shop < 0;
-	}
-
-	if (shop != g_shopActive)
-	{
-		const char* district = CORE::GET_DISTRICTS_NAME();
-
-		g_shopTown = Lower(district ? district : "");
-
-		Log("shoprules: shop " + std::to_string(shop) + " recognised (-1 = none), district '" + g_shopTown + "'");
-
-		// v5.22: log the whole shelf of every shop visited, so the other towns' stores can be added
-		if (shop >= 0)
-		{
-			std::string shelf = "SHOP VISIT: district='" + g_shopTown + "' type=" + (shop == 0 ? "gun" : "general") + " slots:";
-
-			for (int i = 0; i < SHOP_WATCH_HANDLES; i++)
-			{
-				if (priceAt[i] > 0) { shelf += " [" + std::to_string(i) + "]$" + std::to_string(priceAt[i]) + "x" + std::to_string(qtyAt[i]); }
-			}
-
-			Log(shelf);
-		}
-
-		g_shopActive = shop;
-
-		for (int r = 0; r < SHOP_RULE_COUNT; r++) { g_shopSeen[r] = false; g_shopMissing[r] = 0; }
-	}
-
-	if (shop < 0)
-	{
-		return;
-	}
-
-	bool used[SHOP_WATCH_HANDLES] = {};
-
-	for (int r = 0; r < SHOP_RULE_COUNT; r++)
-	{
-		const ShopRule& rule = SHOP_RULES[r];
-
-		if (rule.shop != shop || !RuleTownMatches(rule))
-		{
-			continue;
-		}
-
-		int found = -1;
-
-		if (rule.handle >= 0)
-		{
-			// v5.20m: fixed slot. Present = still on offer (quantity above 0); a bought slot reads quantity 0 and counts as missing.
-			if (qtyAt[rule.handle] > 0 && (priceAt[rule.handle] == rule.origPrice || priceAt[rule.handle] == rule.newPrice)) { found = rule.handle; }
-		}
-
-		// the second slot of a price collision (Survivalist Map) is found by its new price first.
-		for (int i = 0; i < SHOP_WATCH_HANDLES && found < 0 && rule.handle < 0; i++)
-		{
-			if (!used[i] && priceAt[i] == rule.newPrice && qtyAt[i] > 0) { found = i; }
-		}
-
-		// a collided slot that has not been moved yet: take the second handle at the original price.
-		if (found < 0 && rule.handle < 0 && rule.newPrice != rule.origPrice && !g_shopDone.count(r))
-		{
-			int seen = 0;
-
-			for (int i = 0; i < SHOP_WATCH_HANDLES && found < 0; i++)
-			{
-				if (!used[i] && priceAt[i] == rule.origPrice && qtyAt[i] > 0 && ++seen == 2) { found = i; }
-			}
-
-			if (found >= 0)
-			{
-				SHOP::SHOP_SET_ITEM_PURCHASE_PRICE(found, rule.newPrice);
-
-				Log(std::string("shoprules: moved ") + rule.location + " to price " + std::to_string(rule.newPrice) + " (handle " + std::to_string(found) + ")");
-			}
-		}
-
-		if (found >= 0)
-		{
-			used[found] = true;
-
-			g_shopMissing[r] = 0;
-			g_shopSeen[r] = true;
-
-			static int s_lastQty[SHOP_RULE_COUNT] = {};
-			static int s_lastBlocked[SHOP_RULE_COUNT] = {};
-
-			if (qtyAt[found] != s_lastQty[r] || SHOP::SHOP_IS_ITEM_BLOCKED(found) != s_lastBlocked[r])
-			{
-				Log(std::string("shoprules: slot '") + rule.location + "' handle " + std::to_string(found) + " qty " + std::to_string(s_lastQty[r]) + " -> " + std::to_string(qtyAt[found])
-					+ " blocked " + std::to_string(s_lastBlocked[r]) + " -> " + std::to_string(SHOP::SHOP_IS_ITEM_BLOCKED(found)));
-
-				s_lastQty[r] = qtyAt[found];
-				s_lastBlocked[r] = SHOP::SHOP_IS_ITEM_BLOCKED(found);
-			}
-
-			if (g_shopDone.count(r))
-			{
-				// check already sent: do not offer it again
-				if (!SHOP::SHOP_IS_ITEM_BLOCKED(found)) { SHOP::SHOP_SET_ITEM_BLOCKED(found, true); }
-			}
-			else if (SHOP::SHOP_IS_ITEM_BLOCKED(found))
-			{
-				SHOP::SHOP_SET_ITEM_BLOCKED(found, false);
-
-				Log(std::string("shoprules: unblocked ") + rule.location + " (handle " + std::to_string(found) + ")");
-			}
-		}
-		else if (g_shopSeen[r] && !g_shopDone.count(r))
-		{
-			// seen before, gone now, while the rest of the shop is still on screen: that is a purchase
-			if (++g_shopMissing[r] >= 2)
-			{
-				g_shopDone.insert(r);
-
-				std::ofstream out(SHOP_DONE_PATH, std::ios::app);
-
-				out << r << "\n";
-
-				SendCheck(rule.location);
-
-				if (rule.weapon != nullptr)
-				{
-					int index = FindWeaponIndex(rule.weapon);
-
-					if (index >= 0 && !g_vanillaWeapons && !g_apGranted.count((int)TEST_WEAPONS[index].id))
-					{
-						g_shopRemovals.push_back({ GetTickCount64() + 1500, index });
-						g_shopRemovals.push_back({ GetTickCount64() + 4000, index });
-
-						Log(std::string("shoprules: bought ") + rule.weapon + " will be removed again (not received from Archipelago)");
-					}
-				}
-				else
-				{
-					// v5.20m: gear with a known item name is removed again, unless it was given by Archipelago.
-					const char* gearName = nullptr;
-					std::string loc = rule.location;
-
-					if (loc.find("Bandolier") != std::string::npos) { gearName = "BANDOLIER"; }
-					else if (loc.find("Rabbit's Foot") != std::string::npos) { gearName = "RABBITS_FOOT"; }
-
-					if (gearName != nullptr && !g_apGearGranted.count(gearName))
-					{
-						g_gearRemovals.push_back({ GetTickCount64() + 1500, std::string(gearName) });
-						Log(std::string("shoprules: bought ") + gearName + " will be removed again (not received from Archipelago)");
-					}
-					else
-					{
-						Log("shoprules: gear purchase, no known item name to remove (" + loc + ")");
-					}
-				}
-			}
-		}
-	}
-
-	GearRemovalTick();
-
-	for (size_t k = 0; k < g_shopRemovals.size();)
-	{
-		if (GetTickCount64() >= g_shopRemovals[k].first)
-		{
-			int index = g_shopRemovals[k].second;
-
-			if (!g_apGranted.count((int)TEST_WEAPONS[index].id))
-			{
-				RemoveWeaponByIndex(index);
-			}
-
-			g_shopRemovals.erase(g_shopRemovals.begin() + k);
-		}
-		else
-		{
-			k++;
-		}
-	}
+	ShopGunCheck(false);
 }
-
-
 
 // ---------------------------------------------------------------------------------------------
 // Dead Eye progression (level 0 = Dead Eye disabled)
@@ -5304,85 +4962,102 @@ static int g_deadeyeLevel = -1;
 // that holds its handle, and while the level is below 3 (and the mission was not done) writes 0 there: no marker, no blip, no
 // start. At level 3 the handle is put back. The launcher writes the handle again after every load, so this runs every second.
 // (v6.5d's fixed-point push did nothing in test: that point was Landon's camp spot, not the marker.)
-static void LandonLockTick(ULONGLONG _Now)
+// v7.1: the lock is shared by every gated mission (Landon: Dead Eye 3; Seth, New Austin Only goal: the Seth Missions Gate item).
+struct MissionLock
 {
-	static int s_volume = 0, s_slot = -1;
-	static bool s_hidden = false, s_scanned = false;
+	const char* volumeName;   // the mission's start volume in "regions_layout"
+	const char* mission;      // its check: once sent, never locked again
+	const char* tag;          // log prefix
+	int volume = 0, slot = -1;
+	bool hidden = false, scanned = false;
+	ULONGLONG reminded = 0;
+};
 
-	if (g_deadeyeLevel < 0 || !g_apMode) { return; }
-
+static void MissionLockTick(MissionLock& _L, bool _Locked, const char* _Reminder, ULONGLONG _Now)
+{
 	uintptr_t base = GetGlobalPtr();
 
 	if (base == 0) { return; }
 
-	if (s_volume == 0 || !VOLUME::IS_VOLUME_VALID((Volume)s_volume))
+	if (_L.volume == 0 || !VOLUME::IS_VOLUME_VALID((Volume)_L.volume))
 	{
-		int found = Invoke<0xAC830865, int>(OBJECT::FIND_NAMED_LAYOUT("regions_layout"), "launch_Gun01");   // OBJECT::FIND_VOLUME_IN_LAYOUT
+		int found = Invoke<0xAC830865, int>(OBJECT::FIND_NAMED_LAYOUT("regions_layout"), _L.volumeName);   // OBJECT::FIND_VOLUME_IN_LAYOUT
 
 		if (found == 0 || !VOLUME::IS_VOLUME_VALID((Volume)found)) { return; }
 
-		if (found != s_volume) { Log("landon lock: launch_Gun01 volume " + std::to_string(found)); s_scanned = false; }
+		if (found != _L.volume) { Log(std::string(_L.tag) + ": " + _L.volumeName + " volume " + std::to_string(found)); _L.scanned = false; }
 
-		s_volume = found;
+		_L.volume = found;
 	}
 
 	int* g = (int*)base;
 
-	if (!s_scanned)
+	if (!_L.scanned)
 	{
-		s_scanned = true;
-		s_slot = -1;
+		_L.scanned = true;
+		_L.slot = -1;
 
 		int matches = 0;
 		std::string list;
 
 		for (int i = 6667; i < 6667 + 40000; i++)
 		{
-			if (g[i] == s_volume) { if (matches++ == 0) { s_slot = i; } if (matches <= 5) { list += " " + std::to_string(i); } }
+			if (g[i] == _L.volume) { if (matches++ == 0) { _L.slot = i; } if (matches <= 5) { list += " " + std::to_string(i); } }
 		}
 
-		Log("landon lock: volume handle found in " + std::to_string(matches) + " global slot(s):" + list);
+		Log(std::string(_L.tag) + ": volume handle found in " + std::to_string(matches) + " global slot(s):" + list);
 
-		if (matches != 1) { s_slot = -1; }   // not sure which one: do not write anything, keep only the backup
+		if (matches != 1) { _L.slot = -1; }   // not sure which one: do not write anything
 	}
 
 	LoadSentChecks();
 
-	bool locked = g_deadeyeLevel < 3 && !g_sentChecks.count("The Gunslinger's Tragedy");
+	bool locked = _Locked && !g_sentChecks.count(_L.mission);
 
-	if (s_slot >= 0)
+	if (_L.slot >= 0)
 	{
-		if (locked && g[s_slot] == s_volume)
+		if (locked && g[_L.slot] == _L.volume)
 		{
-			g[s_slot] = 0;
+			g[_L.slot] = 0;
 
-			if (!s_hidden) { Log("landon lock: Gun01 marker hidden (Dead Eye level " + std::to_string(g_deadeyeLevel) + ")"); }
+			if (!_L.hidden) { Log(std::string(_L.tag) + ": marker hidden"); }
 
-			s_hidden = true;
+			_L.hidden = true;
 		}
-		else if (!locked && s_hidden && g[s_slot] == 0)
+		else if (!locked && _L.hidden && g[_L.slot] == 0)
 		{
-			g[s_slot] = s_volume;
-			s_hidden = false;
+			g[_L.slot] = _L.volume;
+			_L.hidden = false;
 
-			Log("landon lock: Gun01 marker back (Dead Eye level " + std::to_string(g_deadeyeLevel) + ")");
+			Log(std::string(_L.tag) + ": marker back");
 		}
 	}
 
-	// v6.5f: no push-back. Hiding the marker works (test: one slot, 8369, marker gone), and the start volume covers the town
-	// entrance, so the old backup kept throwing John out of Chuparosa (tester).
-	// v6.5g: instead a reminder while John is inside that volume, at most every 70 s (tester).
-	static ULONGLONG s_reminded = 0;
-
-	if (locked && (s_reminded == 0 || _Now > s_reminded + 70000) && VOLUME::IS_ACTOR_IN_VOLUME(ACTOR::GET_PLAYER_ACTOR(-1), (Volume)s_volume))
+	// a reminder while John is inside the start volume, at most every 70 s (no push-back: tester)
+	if (locked && (_L.reminded == 0 || _Now > _L.reminded + 70000) && VOLUME::IS_ACTOR_IN_VOLUME(ACTOR::GET_PLAYER_ACTOR(-1), (Volume)_L.volume))
 	{
-		s_reminded = _Now;
+		_L.reminded = _Now;
 
-		ApBig("You need Deadeye Level 3 to progress in Story", "");
+		ApBig(_Reminder, "");
 		ApSound("HUD_FAILED_DELAY_MASTER");
 
-		Log("landon lock: reminder shown (John in Chuparosa, Dead Eye level " + std::to_string(g_deadeyeLevel) + ")");
+		Log(std::string(_L.tag) + ": reminder shown");
 	}
+}
+
+static bool g_sethGateOn = false;         // v7.1: "option seth_gate on|off" (New Austin Only goal)
+static bool g_sethGateReceived = false;   // the "Seth Missions Gate" item is in the client's item list
+
+static void StoryLocksTick(ULONGLONG _Now)
+{
+	static MissionLock landon = { "launch_Gun01", "The Gunslinger's Tragedy", "landon lock" };
+	static MissionLock seth = { "launch_Grave01", "Exhuming and Other Fine Hobbies", "seth lock" };
+
+	if (!g_apMode) { return; }
+
+	if (g_deadeyeLevel >= 0) { MissionLockTick(landon, g_deadeyeLevel < 3, "You need Deadeye Level 3 to progress in Story", _Now); }
+
+	if (g_sethGateOn) { MissionLockTick(seth, !g_sethGateReceived, "You need the Seth Missions Gate to progress in Story", _Now); }
 }
 
 static void ApplyDeadEyeLevel(bool _Log)
@@ -5502,6 +5177,7 @@ static std::string DeathCategory(Actor _Player)
 	return "environment";
 }
 
+static ULONGLONG g_deathFromLinkAt = 0;
 static bool g_deathFromLink = false;   // v5.21: a death caused by a received DeathLink is not sent back out (echo suppression)
 
 static void DeathWatch()
@@ -5524,7 +5200,9 @@ static void DeathWatch()
 		Log("death message: " + message);
 
 		// v5.21: the client sends every line of rdr1_ap_deaths.txt as a DeathLink (when DeathLink is on), then deletes the file.
-		if (g_deathFromLink)
+		// v8.0: only a death within 15 s of the DeathLink is "from the link". A DeathLink that failed to kill (cutscene, load
+		// screen) used to leave the flag set, and the next real death was then silently not sent (tester: a fall).
+		if (g_deathFromLink && GetTickCount64() < g_deathFromLinkAt + 15000)
 		{
 			Log("death came from a DeathLink: not reported");
 		}
@@ -5548,6 +5226,7 @@ static void DeathLinkReceive(const std::string& _Text)
 	ApBig("DeathLink", _Text);
 
 	g_deathFromLink = true;
+	g_deathFromLinkAt = GetTickCount64();
 
 	ULONGLONG until = GetTickCount64() + 2000;
 
@@ -5556,7 +5235,23 @@ static void DeathLinkReceive(const std::string& _Text)
 		ScriptWait(0);
 	}
 
-	HEALTH::KILL_ACTOR(ACTOR::GET_PLAYER_ACTOR(-1));
+	// v7.1 (tester): DeathLink blows John up: an explosion at his feet, then a kill in case he somehow survived it.
+	Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
+	Vector3 feet = ACTOR::GET_POSITION(player);
+	Vector3 sphere;
+	sphere.x = 3.0f; sphere.y = 3.0f; sphere.z = 3.0f;
+
+	EXPLOSION::_CREATE_EXPLOSION(&feet, "ExplosionMedium", (Actor)0, &sphere, false);
+	Log("deathlink: explosion at John's feet");
+
+	until = GetTickCount64() + 600;
+
+	while (GetTickCount64() < until)
+	{
+		ScriptWait(0);
+	}
+
+	if (!HEALTH::IS_ACTOR_DEAD(player)) { HEALTH::KILL_ACTOR(player); }
 }
 
 
@@ -5690,11 +5385,14 @@ static void LoadApMaps()
 
 // ---------- mission / stranger tracker ----------
 static std::string g_lastStrangerScript;
+static std::string g_lastOtherStranger;   // v7.3: the last stranger objective seen belongs to a story that is not a check
 static int g_trackerObjective = 0;
 static long long g_prevMiss = -1;
 static long long g_prevRcmc = -1;
 static ULONGLONG g_trackerStableAt = 0;
 static bool g_trackerAfterLoad = false;
+static std::string g_failedMissionScript;   // v7.3: the mission that failed last (a checkpoint retry shows no new objective)
+static ULONGLONG g_failedMissionAt = 0;
 
 static void MissionCompleted()
 {
@@ -5703,15 +5401,68 @@ static void MissionCompleted()
 	// mission came between Old Swindler Blues and A Tempest Looms, and grave02 is A Gentle Drive with Friends).
 	static const char* NO_SCRIPT_MISSION = "Spare the Rod, Spoil the Bandit";
 
+	// v7.3: a mission retried from a checkpoint after failing shows no new objective, so nothing was tracked (You Shall Not Give
+	// False Testimony, failed twice, then finished: "no mission objective was seen"). Fall back to the objective on screen when it
+	// ended, then to the mission that failed in the last 10 minutes; either only if that mission was not sent yet.
+	{
+		// v8.0: a tracked mission that was already sent is a leftover (kept across a load of another save): nothing is tracked
+		LoadSentChecks();
+
+		auto tracked = g_scriptInfo.find(g_lastMissionScript);
+
+		if (tracked != g_scriptInfo.end() && g_sentChecks.count(tracked->second.location))
+		{
+			Log("MISSION DONE: the tracked mission " + tracked->second.location + " was already sent, looking for the real one");
+
+			g_lastMissionScript.clear();
+		}
+	}
+
+	if (g_lastMissionScript.empty())
+	{
+		LoadSentChecks();
+
+		auto usable = [](const std::string& _Script) {
+			auto f = g_scriptInfo.find(_Script);
+			return f != g_scriptInfo.end() && f->second.kind == "mission" && !g_sentChecks.count(f->second.location);
+		};
+
+		auto h = g_hashScript.find((unsigned int)JOURNAL::GET_LAST_NOTE_OBJECTIVE());
+
+		if (h != g_hashScript.end() && usable(h->second))
+		{
+			Log("MISSION DONE: no objective was tracked, the objective on screen is " + h->second);
+
+			g_lastMissionScript = h->second;
+		}
+		else if (!g_failedMissionScript.empty() && GetTickCount64() < g_failedMissionAt + 600000 && usable(g_failedMissionScript))
+		{
+			Log("MISSION DONE: no objective was tracked, taken as the mission that failed before (" + g_failedMissionScript + ")");
+
+			g_lastMissionScript = g_failedMissionScript;
+		}
+	}
+
+	g_failedMissionScript.clear();
+
+	// Still unknown: two story missions show no objective the plugin knows, and each can only come at one point of the story.
+	//   We Shall Be Together in Paradise (the raft): the only story mission open after The Assault on Fort Mercer.
+	//   Spare the Rod, Spoil the Bandit (no script of its own): comes after Justice in Pike's Basin.
+	// v8.0: each is only taken when the mission before it was sent (7.x took ANY unknown mission as Spare the Rod, once).
 	if (g_lastMissionScript.empty() || g_scriptInfo.find(g_lastMissionScript) == g_scriptInfo.end())
 	{
 		LoadSentChecks();
 
-		if (!g_sentChecks.count(NO_SCRIPT_MISSION))
-		{
-			Log("MISSION DONE: unknown script '" + g_lastMissionScript + "', taken as " + NO_SCRIPT_MISSION + " (the only mission without a script)");
+		const char* guess = nullptr;
 
-			SendCheck(NO_SCRIPT_MISSION);
+		if (g_sentChecks.count("The Assault on Fort Mercer") && !g_sentChecks.count("We Shall Be Together in Paradise")) { guess = "We Shall Be Together in Paradise"; }
+		else if (g_sentChecks.count("Justice in Pike's Basin") && !g_sentChecks.count(NO_SCRIPT_MISSION)) { guess = NO_SCRIPT_MISSION; }
+
+		if (guess != nullptr)
+		{
+			Log("MISSION DONE: unknown script '" + g_lastMissionScript + "', taken as " + guess + " (the next mission the plugin cannot see)");
+
+			SendCheck(guess);
 
 			g_lastMissionScript.clear();
 
@@ -5721,9 +5472,9 @@ static void MissionCompleted()
 
 	if (g_lastMissionScript.empty())
 	{
-		Log("MISSION DONE: no mission objective was seen (unmapped mission). Use 'sendcheck <name>' if a check is missing.");
+		Log("MISSION DONE: no mission objective was seen (unmapped mission). Use /sendcheck <name> in the client if a check is missing.");
 
-		ApSay(Tag("red", "Mission finished, but it could not be identified") + "\nTell the developer; the log has the details.");
+		ApSay(Tag("red", "Mission finished, but it could not be identified") + "\nType /sendcheck and the mission's name in the client.");
 
 		return;
 	}
@@ -5734,7 +5485,7 @@ static void MissionCompleted()
 	{
 		Log("MISSION DONE: script " + g_lastMissionScript + " is not in rdr1_ap_scriptmap.txt");
 
-		ApSay(Tag("red", "Unmapped mission finished") + "\nScript " + g_lastMissionScript + " (see log)");
+		ApSay(Tag("red", "Mission finished, but it could not be identified") + "\nType /sendcheck and the mission's name in the client.");
 
 		g_lastMissionScript.clear();
 
@@ -5750,128 +5501,375 @@ static void MissionCompleted()
 	g_lastMissionScript.clear();
 }
 
-// v6.2: the game only adds to "stranger missions completed" (sn_rcmc) in the FINAL part of a stranger's story (in the decompiled
-// scripts only rcm_water4, rcm_abandoned6, ... touch it). The objective last seen is not always that stranger: Water and Honesty's
-// last part was credited to "Let No Man Put Asunder" part 1 because John had just met that stranger (tester). So the plugin now
-// watches which final-part stranger script is RUNNING, and credits the arc whose final script ran last.
-static std::string g_finalStrangerScript;
-static ULONGLONG g_finalStrangerSeen = 0;
-
-static void FinalStrangerWatch(ULONGLONG _Now)
+static void StrangerPartCompleted(int _Honor, int _Fame, int _Cash, int _HonorBefore, int _FameBefore)
 {
-	static ULONGLONG s_next = 0;
+	// v7.3: the count only goes up when a stranger's story ENDS (in the game's scripts only the last part of each story adds to
+	// it), but that last part often shows no objective of its own, so "the stranger seen last" was the wrong one whenever John
+	// met someone else in between (tester log: Let No Man Put Asunder ended and Water and Honesty was sent; Water and Honesty
+	// ended and Flowers for a Lady was sent). Now every story that was started and not sent yet is scored against what the
+	// ending paid out (each story's last part gives its own mix of honor, fame and cash), plus a bonus for the stranger seen
+	// last, and the best one is sent.
+	struct ArcPay { const char* location; const char* patterns; };   // honor, fame, cash: + - 0 or ? (any); cash can be S (under $100) or B; alternatives split by |
 
-	if (_Now < s_next) { return; }
+	static const ArcPay PAY[] = {
+		{"American Appetites", "++?|-+?"}, {"Aztec Gold", "0+?"}, {"California", "++?"}, {"Deadalus and Son", "0+?"},
+		{"Eva in Peril", "++?"}, {"Flowers for a Lady", "++S"}, {"Funny Man", "0+?"}, {"Jenny's Faith", "++0"},
+		{"Let No Man Put Asunder", "+0?"}, {"Lights, Camera, Action", "++?"}, {"Love is the Opiate", "++?"},
+		{"Poppycock", "++?|-+?"}, {"Remember My Family", "++?"}, {"The Wronged Woman", "0+?"}, {"Water and Honesty", "++B|0+S"},
+		{"Who Are You to Judge?", "+0?"} };
 
-	s_next = _Now + 1000;
+	// v8.0: honor stops at +-5000 and fame at 10000, and a bandana blocks both, so a story can pay less than its script says.
+	// A value that was at its limit before the ending counts as "any"; if nothing at all was paid, the payout says nothing.
+	char got[3] = { _Honor >= 40 ? '+' : (_Honor <= -40 ? '-' : '0'), _Fame >= 20 ? '+' : '0', _Cash >= 100 ? 'B' : (_Cash >= 5 ? 'S' : '0') };
 
-	// arcs that also count as "stranger missions completed" in the game but are not checks here: when one of them ends, nothing
-	// is credited
-	static const char* OTHER_FINALS[] = { "rcm_blackwater5", "rcm_bonnie3", "rcm_lovesahorse3", "rcm_mackenna2", "rcm_marshal4",
-		"rcm_merchant4", "rcm_mother4", "rcm_return2", "rcm_ricketts2", "rcm_sasquatch7", "rcm_seth2" };
+	if (_HonorBefore >= 4950 || _HonorBefore <= -4950) { got[0] = '?'; }
+	if (_FameBefore >= 9950) { got[1] = '?'; }
 
-	for (const char* name : OTHER_FINALS)
+	bool paidNothing = got[0] != '+' && got[0] != '-' && got[1] != '+' && got[2] == '0';
+
+	auto last = g_scriptInfo.find(g_lastStrangerScript);
+	std::string lastArc = last != g_scriptInfo.end() ? last->second.location : std::string();
+	bool lastFinal = last != g_scriptInfo.end() && last->second.final;
+
+	LoadSentChecks();
+	ProgressLoad();
+
+	std::string best;        // best story that was not sent yet
+	int bestScore = -100;
+	long long bestSeen = -1;
+	int bestSentScore = -100;   // best story that WAS sent already (the ending of an older save played again)
+	std::string bestSent;
+	std::string detail;
+
+	for (const auto& kv : g_progress)
 	{
-		if (CORE::_IS_ANY_NAMED_SCRIPT_RUNNING(name))
-		{
-			if (g_finalStrangerScript != name) { Log(std::string("tracker: non-check stranger arc ending: ") + name); }
+		if (kv.first.rfind("strangerseen:", 0) != 0) { continue; }
 
-			g_finalStrangerScript = name;
-			g_finalStrangerSeen = _Now;
+		std::string arc = kv.first.substr(13);
+		int pay = 0;
+
+		for (const ArcPay& entry : PAY)
+		{
+			if (arc != entry.location || paidNothing) { continue; }
+
+			pay = -100;
+
+			std::string patterns = entry.patterns;
+
+			for (size_t at = 0; at < patterns.size(); at += 4)
+			{
+				int score = 0;
+
+				for (int i = 0; i < 3; i++) { char want = patterns[at + i]; if (want != '?' && got[i] != '?') { score += (want == got[i] || (want == '+' && i == 2 && got[i] != '0')) ? 1 : -1; } }
+
+				pay = (std::max)(pay, score);
+			}
 		}
+
+		// the payout counts double; the stranger seen last only breaks ties, unless it was a last part's own objective
+		int score = pay * 2 + (arc == lastArc ? (lastFinal ? 6 : 1) : 0);
+
+		if (g_sentChecks.count(arc))
+		{
+			if (score > bestSentScore) { bestSentScore = score; bestSent = arc; }
+
+			continue;
+		}
+
+		detail += " " + arc + "=" + std::to_string(score);
+
+		if (score > bestScore || (score == bestScore && kv.second > bestSeen)) { best = arc; bestScore = score; bestSeen = kv.second; }
 	}
 
-	for (const auto& kv : g_scriptInfo)
+	Log(std::string("tracker: a stranger story ended. Paid honor ") + std::to_string(_Honor) + " fame " + std::to_string(_Fame) + " cash " + std::to_string(_Cash)
+		+ " (" + std::string(got, 3) + "), last seen '" + g_lastStrangerScript + "', started and not sent:" + (detail.empty() ? " none" : detail));
+
+	// the epilogue is the goal: when its objectives were the last ones seen, it is the story that ended
+	if (lastArc == "Remember My Family" && !g_sentChecks.count(lastArc)) { best = lastArc; bestScore = 100; }
+
+	if (!bestSent.empty() && bestSentScore > bestScore && bestSentScore >= 2)
 	{
-		if (kv.second.kind == "stranger" && kv.second.final && CORE::_IS_ANY_NAMED_SCRIPT_RUNNING(kv.first.c_str()))
-		{
-			if (g_finalStrangerScript != kv.first) { Log("tracker: final stranger part running: " + kv.second.location + " (" + kv.first + ")"); }
+		Log("STRANGER DONE: taken as " + bestSent + " again (already sent, score " + std::to_string(bestSentScore) + "): nothing sent");
 
-			g_finalStrangerScript = kv.first;
-			g_finalStrangerSeen = _Now;
-		}
-
-		// v6.4: a story mission whose objectives are not in the hash map (We Shall Be Together in Paradise, fort02, test
-		// 2026-11-05) is still found by its running script. Only while no mission is known yet, so a script that starts early for
-		// the next mission cannot take over the one being played.
-		// Missions already sent are skipped (the script of the mission just finished can still be running for a moment).
-		if (kv.second.kind == "mission" && g_lastMissionScript.empty() && !g_sentChecks.count(kv.second.location)
-			&& CORE::_IS_ANY_NAMED_SCRIPT_RUNNING(kv.first.c_str()))
-		{
-			Log("tracker: mission " + kv.second.location + " (" + kv.first + ", running script)");
-
-			g_lastMissionScript = kv.first;
-		}
-	}
-}
-
-static void StrangerPartCompleted()
-{
-	// prefer the final-part script that was running (within the last 2 minutes): sn_rcmc only moves at the end of an arc
-	if (!g_finalStrangerScript.empty() && GetTickCount64() < g_finalStrangerSeen + 120000)
-	{
-		auto f = g_scriptInfo.find(g_finalStrangerScript);
-
-		if (f == g_scriptInfo.end())
-		{
-			Log("STRANGER DONE: " + g_finalStrangerScript + " ended, which is not a check");
-
-			g_finalStrangerScript.clear();
-			g_lastStrangerScript.clear();
-
-			return;
-		}
-
-		if (f != g_scriptInfo.end())
-		{
-			Log("STRANGER DONE: " + f->second.location + " (final part " + g_finalStrangerScript + " was running)");
-
-			SendCheck(f->second.location);
-
-			if (f->second.location == "Remember My Family") { std::ofstream out(OUTBOX_PATH, std::ios::app); out << "GOAL: Remember My Family\n"; }
-
-			g_finalStrangerScript.clear();
-			g_lastStrangerScript.clear();
-
-			return;
-		}
-	}
-
-	auto it = g_scriptInfo.find(g_lastStrangerScript);
-
-	if (g_lastStrangerScript.empty() || it == g_scriptInfo.end())
-	{
-		Log("STRANGER DONE: unknown stranger script '" + g_lastStrangerScript + "'");
+		g_lastStrangerScript.clear();
+		g_lastOtherStranger.clear();
 
 		return;
 	}
 
-	const ScriptInfo& info = it->second;
+	// stories started before v7.3 are not on the list: fall back to the stranger seen last, as before
+	if (best.empty() && !lastArc.empty() && !g_sentChecks.count(lastArc)) { best = lastArc; bestScore = 0; }
 
-	Log("STRANGER DONE: " + info.location + " part " + info.group + (info.final ? " (last part)" : "") + " (script " + g_lastStrangerScript + ")");
+	g_lastStrangerScript.clear();
 
-	// Fallback when no final-part script was seen running: the counter only moves when a stranger's story ends (confirmed twice by
-	// the tester: Water and Honesty, Let No Man Put Asunder), so the arc of the last stranger seen is done even if our map does not
-	// call that part the final one (the map had "Let No Man Put Asunder" ending in part 6; it ends in part 4).
-	if (true)
+	if (!g_lastOtherStranger.empty() && bestScore < 3)
 	{
-		SendCheck(info.location);
+		Log("STRANGER DONE: taken as the story that is not a check (" + g_lastOtherStranger + " was the last one seen): nothing sent");
 
-		if (info.location == "Remember My Family") { std::ofstream out(OUTBOX_PATH, std::ios::app); out << "GOAL: Remember My Family\n"; }
+		g_lastOtherStranger.clear();
+
+		return;
 	}
-	else
+
+	g_lastOtherStranger.clear();
+
+	if (best.empty() || bestScore < 0)
 	{
-		ApSay(Tag("green", "Stranger progress") + "\n" + info.location + " (part " + info.group + ")");
+		Log("STRANGER DONE: could not tell which story ended (a story that is not a check, or one this list does not know). Use /sendcheck <name> in the client if a check is missing.");
+
+		return;
+	}
+
+	Log("STRANGER DONE: " + best + " (score " + std::to_string(bestScore) + ")");
+
+	SendCheck(best);
+
+	if (best == "Remember My Family") { std::ofstream out(OUTBOX_PATH, std::ios::app); out << "GOAL: Remember My Family\n"; }
+}
+
+// v8.0: the game's own stranger table. The scripts keep one entry per stranger part (77 parts, in story order) in
+// Global_116927 and set an entry's state to 6 when that part is finished ("Global_116927[part] = 6" in every rcm_ script).
+// A story is done when its LAST part reads 6, so the plugin reads that directly instead of guessing from the count.
+// Checked against a tester's game (2026-11-13): the four finished stories read 6, the started-but-unfinished ones 1.
+// Layout: 4-byte index 116927 is the header (200), part N's state is at 116929 + 12 * N.
+struct StrangerStory { const char* location; int lastPart; };
+
+static const StrangerStory STRANGER_STORIES[] = {
+	{"Let No Man Put Asunder", 3}, {"Aztec Gold", 9}, {"California", 14}, {"American Appetites", 20}, {"Flowers for a Lady", 22},
+	{"Poppycock", 27}, {"Funny Man", 31}, {"Who Are You to Judge?", 34}, {"Deadalus and Son", 37}, {"I Know You", 42},
+	{"Jenny's Faith", 44}, {"Eva in Peril", 48}, {"Lights, Camera, Action", 53}, {"Love is the Opiate", 56},
+	{"American Lobbyist", 59}, {"The Prohibitionist", 63}, {"Remember My Family", 67}, {"Water and Honesty", 71},
+	{"The Wronged Woman", 76} };
+
+static const int STRANGER_STORY_COUNT = (int)(sizeof(STRANGER_STORIES) / sizeof(STRANGER_STORIES[0]));
+
+// state of a story's last part, or -1 when the table is not where it is expected (then the payout rule below is used)
+static int StrangerStoryState(int _Story)
+{
+	uintptr_t base = GetGlobalPtr();
+
+	if (base == 0) { return -1; }
+
+	const int* table = (const int*)(base + (uintptr_t)116927 * 4);
+
+	if (table[0] != 200) { return -1; }
+
+	int state = table[2 + 12 * STRANGER_STORIES[_Story].lastPart];
+
+	return (state < 0 || state > 20) ? -1 : state;
+}
+
+// Sends a story when its last part turns to "finished" while the plugin is watching. After a load the table is compared with
+// what it was before: one newly finished story together with +1 on the game's count is a story that ended inside the load
+// screen; anything else is another save, and is only taken as the new starting point.
+// Returns false when the table can't be read.
+static bool StrangerTableTick(bool _AfterLoad, bool _CountWentUpByOne)
+{
+	static int s_state[STRANGER_STORY_COUNT];
+	static bool s_known = false;
+	static bool s_said = false;
+
+	int now[STRANGER_STORY_COUNT];
+
+	for (int i = 0; i < STRANGER_STORY_COUNT; i++)
+	{
+		now[i] = StrangerStoryState(i);
+
+		if (now[i] < 0)
+		{
+			if (!s_said) { Log("stranger table: not readable, using the payout rule instead"); s_said = true; }
+
+			return false;
+		}
+	}
+
+	if (!s_said) { Log("stranger table: readable, stranger checks come from the game's own table"); s_said = true; }
+
+	std::vector<int> done;
+
+	for (int i = 0; i < STRANGER_STORY_COUNT; i++) { if (s_known && now[i] == 6 && s_state[i] != 6) { done.push_back(i); } }
+
+	bool send = !done.empty() && (!_AfterLoad || (done.size() == 1 && _CountWentUpByOne));
+
+	if (!done.empty() && !send) { Log("stranger table: " + std::to_string(done.size()) + " stories finished across a load (another save): not counted"); }
+
+	for (int i = 0; i < STRANGER_STORY_COUNT; i++) { s_state[i] = now[i]; }
+
+	s_known = true;
+
+	if (!send) { return true; }
+
+	for (int i : done)
+	{
+		std::string location = STRANGER_STORIES[i].location;
+
+		Log("STRANGER DONE: " + location + " (the game's stranger table)");
+
+		SendCheck(location);
+
+		if (location == "Remember My Family") { std::ofstream out(OUTBOX_PATH, std::ios::app); out << "GOAL: Remember My Family\n"; }
 	}
 
 	g_lastStrangerScript.clear();
+	g_lastOtherStranger.clear();
+
+	return true;
+}
+
+// v8.0: the game's own mission table, read the same way. The mission launcher (long_update_thread) registers the 57 story
+// missions with ids 1..57 and keeps one entry per mission in Global_21684: the id sits in the first field (id << 12, the low
+// bits are flags, story missions have 1 in the lowest four) and the next field is the state, 3 (or 4) once the mission is done.
+// Checked against a tester's game (2026-11-13): the 21 story missions sent so far were exactly the 21 entries in state 3,
+// including Spare the Rod, Spoil the Bandit (id 21, script marshal04), which the objective tracker could never see.
+// Layout: 4-byte index 21684 is the header, entry N is at 21686 + 14 * N.
+// v8.4: sixteen names were on the wrong id (pairs and one group of four that the old script map had guessed, all marked
+// "low"): 15/16, 26/27, 31/32, 38/39, 43/44/47/48, 50/51/55/56. Checked against what each mission script does (race, train,
+// duel, bank, crows...) and the game's own unlock order; the missions sent the right number of checks, under swapped names.
+static const char* STORY_MISSION_BY_ID[58] = { "",
+	"Exodus in America",
+	"New Friends, Old Problems",
+	"Obstacles in Our Path",
+	"This is Armadillo, USA",
+	"Women and Cattle",
+	"Wild Horses, Tamed Passions",
+	"A Tempest Looms",
+	"Political Realities in Armadillo",
+	"Justice in Pike's Basin",
+	"Old Swindler Blues",
+	"You Shall Not Give False Testimony, Except for Profit",
+	"Exhuming and Other Fine Hobbies",
+	"A Gentle Drive with Friends",
+	"Let the Dead Bury Their Dead",
+	"Liars, Cheats and Other Proud Americans",
+	"Can a Swindler Change His Spots?",
+	"The Sport of Kings, and Liars",
+	"A Frenchman, a Welshman and an Irishman",
+	"Man is Born Unto Trouble",
+	"On Shaky's Ground",
+	"Spare the Rod, Spoil the Bandit",
+	"The Burning",
+	"Hanging Bonnie MacFarlane",
+	"The Assault on Fort Mercer",
+	"We Shall Be Together in Paradise",
+	"Civilization, At Any Price",
+	"The Demon Drink",
+	"Empty Promises",
+	"Mexican Caesar",
+	"The Gunslinger's Tragedy",
+	"Lucky in Love",
+	"Landon Ricketts Rides Again",
+	"The Mexican Wagon Train",
+	"My Sister's Keeper",
+	"Must a Savior Die?",
+	"Cowards Die Many Times",
+	"The Great Mexican Train Robbery",
+	"Father Abraham",
+	"Captain De Santa's Downfall",
+	"The Gates of El Presidio",
+	"An Appointed Time",
+	"Bear One Another's Burdens",
+	"Great Men Are Not Always Wise",
+	"At Home with Dutch",
+	"For Purely Scientific Purposes",
+	"The Prodigal Son Returns (to Yale)",
+	"And You Will Know the Truth",
+	"And the Truth Will Set You Free",
+	"The Outlaw's Return",
+	"Pestilence",
+	"Old Friends, New Problems",
+	"John Marston and Son",
+	"Wolves, Dogs and Sons",
+	"Spare the Love, Spoil the Child",
+	"By Sweat and Toil",
+	"A Continual Feast",
+	"The Last Enemy That Shall Be Destroyed" };
+
+// fills _State[1..57] (-1 = entry not found); false when the table is not where it is expected
+static bool ReadMissionTable(int* _State)
+{
+	uintptr_t base = GetGlobalPtr();
+
+	if (base == 0) { return false; }
+
+	const int* table = (const int*)(base + (uintptr_t)21684 * 4);
+	int count = table[0];
+
+	if (count < 60 || count > 400) { return false; }
+
+	for (int id = 0; id <= 57; id++) { _State[id] = -1; }
+
+	int found = 0;
+
+	for (int n = 0; n < count && n < 200; n++)
+	{
+		int head = table[2 + 14 * n];
+		int state = table[2 + 14 * n + 1];
+		int id = head >> 12;
+
+		if ((head & 0xF) != 1 || id < 1 || id > 57 || state < 0 || state > 10 || _State[id] != -1) { continue; }
+
+		_State[id] = state;
+		found++;
+	}
+
+	return found == 57;
+}
+
+// Same rules as the stranger table: a mission is sent when its entry turns to "done" while the plugin is watching; after a
+// load, one newly finished mission together with +1 on the game's count is a mission that ended inside the load screen.
+static bool MissionTableTick(bool _AfterLoad, bool _CountWentUpByOne)
+{
+	static int s_state[58];
+	static bool s_known = false;
+	static bool s_said = false;
+
+	int now[58];
+
+	if (!ReadMissionTable(now))
+	{
+		if (!s_said) { Log("mission table: not readable, using the objective tracker instead"); s_said = true; }
+
+		return false;
+	}
+
+	if (!s_said) { Log("mission table: readable, story mission checks come from the game's own table"); s_said = true; }
+
+	std::vector<int> done;
+
+	for (int id = 1; id <= 57; id++)
+	{
+		bool finished = now[id] == 3 || now[id] == 4;
+		bool was = s_state[id] == 3 || s_state[id] == 4;
+
+		if (s_known && finished && !was) { done.push_back(id); }
+	}
+
+	bool send = !done.empty() && (!_AfterLoad || (done.size() == 1 && _CountWentUpByOne));
+
+	if (!done.empty() && !send) { Log("mission table: " + std::to_string(done.size()) + " missions finished across a load (another save): not counted"); }
+
+	for (int id = 1; id <= 57; id++) { s_state[id] = now[id]; }
+
+	s_known = true;
+
+	if (!send) { return true; }
+
+	for (int id : done)
+	{
+		Log(std::string("MISSION DONE: ") + STORY_MISSION_BY_ID[id] + " (the game's mission table, id " + std::to_string(id) + ")");
+
+		SendCheck(STORY_MISSION_BY_ID[id]);
+	}
+
+	g_lastMissionScript.clear();
+	g_failedMissionScript.clear();
+
+	return true;
 }
 
 static void MissionTrackerTick(ULONGLONG _Now)
 {
 	if (!g_mapsLoaded) { LoadApMaps(); }
-
-	if (GAME::GET_GAME_STATE() == 3) { FinalStrangerWatch(_Now); }
 
 	if (GAME::GET_GAME_STATE() != 3)
 	{
@@ -5881,10 +5879,15 @@ static void MissionTrackerTick(ULONGLONG _Now)
 		return;
 	}
 
+	// failing again during a checkpoint retry (nothing tracked): the failed mission is still the one being played
+	if (UI::UI_ISACTIVE("MissionFailedMenu") && g_lastMissionScript.empty() && !g_failedMissionScript.empty()) { g_failedMissionAt = _Now; }
+
 	if (UI::UI_ISACTIVE("MissionFailedMenu") && !g_lastMissionScript.empty())
 	{
 		Log("tracker: mission failed, back to free roam (" + g_lastMissionScript + ")");
 
+		g_failedMissionScript = g_lastMissionScript;
+		g_failedMissionAt = _Now;
 		g_lastMissionScript.clear();
 	}
 
@@ -5902,9 +5905,27 @@ static void MissionTrackerTick(ULONGLONG _Now)
 
 			if (info != g_scriptInfo.end() && info->second.kind == "stranger")
 			{
-				if (g_lastStrangerScript != h->second) { Log("tracker: stranger " + info->second.location + " part " + info->second.group + " (" + h->second + ")"); }
+				if (g_lastStrangerScript != h->second)
+				{
+					Log("tracker: stranger " + info->second.location + " part " + info->second.group + " (" + h->second + ")");
+
+					// v7.3: remember (per multiworld) that this story was started, and in which order they were last seen
+					long long seq = ProgressGet("strangerseq") + 1;
+
+					ProgressSet("strangerseq", seq);
+					ProgressSet("strangerseen:" + info->second.location, seq);
+				}
 
 				g_lastStrangerScript = h->second;
+				g_lastOtherStranger.clear();
+			}
+			else if (info == g_scriptInfo.end() && h->second.rfind("rcm_", 0) == 0)
+			{
+				// v7.3: a stranger story that is not a check (Bonnie's jobs, the Sasquatch hunter, ...). It was taken for a story
+				// mission before. When its story ends the count goes up too, and nothing must be sent for it.
+				if (g_lastOtherStranger != h->second) { Log("tracker: stranger story that is not a check (" + h->second + ")"); }
+
+				g_lastOtherStranger = h->second;
 			}
 			else
 			{
@@ -5939,16 +5960,62 @@ static void MissionTrackerTick(ULONGLONG _Now)
 	bool afterLoad = g_trackerAfterLoad;
 	g_trackerAfterLoad = false;
 
-	if (miss > g_prevMiss)
+	// the game's own mission table decides when it can be read; the objective tracker below is only the fallback
+	bool missionTable = MissionTableTick(afterLoad, miss == g_prevMiss + 1);
+
+	if (miss > g_prevMiss && !missionTable)
 	{
-		if (!afterLoad || (miss == g_prevMiss + 1 && !g_lastMissionScript.empty())) { MissionCompleted(); }
-		else { Log("tracker: missions completed went " + std::to_string(g_prevMiss) + " -> " + std::to_string(miss) + " across a load (another save): not counted"); }
+		// across a load, +1 is a mission that ended inside the load screen if one was being played: tracked, failed and retried
+		// from a checkpoint, or the raft to Mexico (which the plugin cannot see and which ends in a load)
+		LoadSentChecks();
+
+		bool raftNext = g_sentChecks.count("The Assault on Fort Mercer") && !g_sentChecks.count("We Shall Be Together in Paradise");
+
+		if (!afterLoad || (miss == g_prevMiss + 1 && (!g_lastMissionScript.empty() || !g_failedMissionScript.empty() || raftNext))) { MissionCompleted(); }
+		else
+		{
+			Log("tracker: missions completed went " + std::to_string(g_prevMiss) + " -> " + std::to_string(miss) + " across a load (another save): not counted");
+
+			g_lastMissionScript.clear();   // v8.0: whatever was tracked belonged to the other save
+			g_failedMissionScript.clear();
+		}
 	}
 
-	if (rcmc > g_prevRcmc)
+	// v7.3: honor / fame / cash a moment ago, to see what a stranger story's ending paid out
+	struct PaySample { ULONGLONG at; int honor, fame, cash; };
+	static std::deque<PaySample> s_pay;
+	static ULONGLONG s_strangerDue = 0;
+	static PaySample s_strangerBefore = {};
+
+	PaySample sample = { _Now, (int)std::lround(StatGet(1)), (int)std::lround(StatGet(3)), (int)std::lround(StatGet(0)) };
+
+	if (afterLoad) { s_pay.clear(); }
+
+	if (s_pay.empty() || _Now >= s_pay.back().at + 250) { s_pay.push_back(sample); }
+
+	while (s_pay.size() > 1 && s_pay[1].at + 2000 <= _Now) { s_pay.pop_front(); }   // the front is the value about 2 s ago
+
+	// the game's own stranger table decides when it can be read; the payout rule below is only the fallback
+	bool strangerTable = StrangerTableTick(afterLoad, rcmc == g_prevRcmc + 1);
+
+	if (rcmc > g_prevRcmc && !strangerTable)
 	{
-		if (!afterLoad || (rcmc == g_prevRcmc + 1 && !g_lastStrangerScript.empty())) { StrangerPartCompleted(); }
+		if (!afterLoad || (rcmc == g_prevRcmc + 1 && !g_lastStrangerScript.empty()))
+		{
+			// the payout can land a moment after the count: decide 1.5 s from now
+			if (s_strangerDue == 0) { s_strangerBefore = s_pay.front(); }
+
+			s_strangerDue = _Now + 1500;
+		}
 		else { Log("tracker: stranger parts went " + std::to_string(g_prevRcmc) + " -> " + std::to_string(rcmc) + " across a load (another save): not counted"); }
+	}
+
+	if (s_strangerDue != 0 && _Now >= s_strangerDue)
+	{
+		s_strangerDue = 0;
+
+		StrangerPartCompleted(sample.honor - s_strangerBefore.honor, sample.fame - s_strangerBefore.fame, sample.cash - s_strangerBefore.cash,
+			s_strangerBefore.honor, s_strangerBefore.fame);
 	}
 
 	g_prevMiss = miss;
@@ -5957,151 +6024,6 @@ static void MissionTrackerTick(ULONGLONG _Now)
 
 // ---------- received items ----------
 static const char* ITEMS_PATH = "rdr1_ap_items.txt";
-
-// v5.22 Herbert Moon trap: an invisible Herbert Moon (the only model of him in the actor list is the Undead Nightmare one, id 1283)
-// stands right behind John and talks: shopkeeper chatter contexts from shopkeeper_brain / rdr2init (SHOP_BROWSE_CHATTER etc.),
-// spoken with SAY_SINGLE_LINE_STRING like the scripts do. He follows John for 15 s, then he is removed.
-static Actor g_herbertActor = 0;
-// v6.2: the tester heard nothing. Voices are assigned per actor (SET_AMBIENT_VOICE_NAME; in the scripts the voice names are the
-// model names), so Herbert now gets his own voice explicitly. "herbertvoice <name>", "herbertsay <line>" and "herbertvisible 1"
-// change the voice, the lines and the visibility for testing without a rebuild.
-// v6.4: still silent in test 2026-11-05 with SAY_SINGLE_LINE_STRING + MISC_HerbertMoon. The game's own shopkeeper_brain speaks
-// with SAY_SINGLE_LINE_CONTEXT(actor, context id, player, 0, 0, 0, -1, -1, 0, 1) after AI_SPEECH_SET_ALLOW_FOR_ACTOR(actor, 1),
-// so that is the default now ("herbertmode string" goes back). The learned shopkeeper model brings its own voice, so no voice
-// is forced unless "herbertvoice <name>" sets one ("herbertvoice none" clears it). Every line logs whether speech is playing.
-static std::string g_herbertVoice = "";
-static bool g_herbertContext = true;
-static ULONGLONG g_herbertCheckAt = 0;
-static std::string g_herbertForcedLine;
-static bool g_herbertVisible = false;
-static ULONGLONG g_herbertNextLine = 0;
-static ULONGLONG g_herbertUntil = 0;
-static int g_herbertLines = 0;
-
-static void HerbertSpeak()
-{
-	static const char* LINES[] = { "SHOP_BROWSE_CHATTER", "SHOP_ENTER", "SHOP_TRANSACTION", "SHOP_END_TRANSACTION", "SHOP_BROWSE_CHATTER" };
-	static const int CONTEXTS[] = { 89, 87, 90, 88, 87 };   // SHOP_ENTER, SHOP_BROWSE_CHATTER, SHOP_TRANSACTION, SHOP_END_TRANSACTION (rdr2init)
-
-	Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
-
-	if (g_herbertContext && g_herbertForcedLine.empty())
-	{
-		int context = CONTEXTS[g_herbertLines % 5];
-
-		Invoke<0x31BAF169, void>(g_herbertActor, context, player, 0, 0, 0, -1, -1, 0, 1);   // AUDIO::SAY_SINGLE_LINE_CONTEXT
-
-		Log("herbert: says context " + std::to_string(context));
-	}
-	else
-	{
-		const char* line = g_herbertForcedLine.empty() ? LINES[std::rand() % 5] : g_herbertForcedLine.c_str();
-
-		Invoke<0xBA734A15, void>(g_herbertActor, line, 1, 1, 0, 0, 1, 0);   // AUDIO::SAY_SINGLE_LINE_STRING
-
-		Log(std::string("herbert: says ") + line);
-	}
-
-	g_herbertCheckAt = GetTickCount64() + 600;
-}
-
-static void HerbertCommand()
-{
-	ActorModel model = (ActorModel)1283;   // ACTOR_UN_MISC_HerbertMoon, unless the real one was learned in his store
-
-	{
-		std::ifstream in("rdr1_ap_herbert.txt");
-		int learned = 0;
-
-		if (in >> learned && learned > 0) { model = (ActorModel)learned; }
-	}
-
-	STREAM::STREAMING_REQUEST_ACTOR(model, true, true);
-
-	ULONGLONG start = GetTickCount64();
-
-	while (!STREAM::STREAMING_IS_ACTOR_LOADED(model, 0) && GetTickCount64() < start + 3000) { ScriptWait(0); }
-
-	Actor player = ACTOR::GET_PLAYER_ACTOR(-1);
-	Vector3 position = ACTOR::GET_POSITION(player);
-
-	if (!STREAM::STREAMING_IS_ACTOR_LOADED(model, 0))
-	{
-		Log("herbert: model did not load");
-
-		ApBig("Herbert Moon", "Herbert Moon speaks sweet nothings into your ear... (he could not make it)");
-
-		return;
-	}
-
-	Layout layout = OBJECT::FIND_NAMED_LAYOUT("PlayerLayout");
-	std::string name = "ap_herbert_" + std::to_string(g_spawnCounter++);
-
-	g_herbertActor = OBJECT::CREATE_ACTOR_IN_LAYOUT(layout, name.c_str(), model, Vector2(position.x + 1.0f, position.y + 0.5f), position.z + 1.0f, Vector2(), 0.0f);
-
-	if ((int)g_herbertActor <= 0) { Log("herbert: spawn failed"); g_herbertActor = 0; return; }
-
-	if (!g_herbertVisible) { ACTORDRAW::SET_DRAW_ACTOR(g_herbertActor, false); }
-	ACTOR::SET_ACTOR_INVULNERABILITY(g_herbertActor, true);
-	AI_SPEECH::AI_SPEECH_SET_ALLOW_FOR_ACTOR((int)g_herbertActor, 1);
-	if (!g_herbertVoice.empty()) { AUDIO::SET_AMBIENT_VOICE_NAME(g_herbertActor, g_herbertVoice.c_str()); }
-	Log("herbert: model " + std::to_string((int)model) + ", voice " + (g_herbertVoice.empty() ? std::string("(model's own)") : g_herbertVoice)
-		+ (g_herbertVisible ? ", visible" : ", invisible") + (g_herbertContext ? ", context lines" : ", string lines"));
-
-	g_herbertLines = 0;
-	g_herbertNextLine = GetTickCount64() + 300;
-	g_herbertUntil = GetTickCount64() + 15000;
-
-	// v6.2: no second message here, the trap warning already said it (tester: every trap showed two)
-
-	Log("herbert: spawned " + std::to_string((int)g_herbertActor));
-}
-
-static void HerbertTick(ULONGLONG _Now)
-{
-	if (g_herbertActor == 0) { return; }
-
-	if (_Now >= g_herbertUntil || !ENTITY::IS_ACTOR_VALID(g_herbertActor))
-	{
-		if (ENTITY::IS_ACTOR_VALID(g_herbertActor)) { OBJECT::DESTROY_ACTOR(g_herbertActor); }
-
-		g_herbertActor = 0;
-
-		Log("herbert: gone");
-
-		return;
-	}
-
-	// keep him at John's shoulder (v6.4: only when he falls behind, a teleport every tick may cut his line off)
-	Vector3 p = ACTOR::GET_POSITION(ACTOR::GET_PLAYER_ACTOR(-1));
-	Vector3 h = ACTOR::GET_POSITION(g_herbertActor);
-	float dx = h.x - p.x, dy = h.y - p.y, dz = h.z - p.z;
-
-	if (dx * dx + dy * dy + dz * dz > 6.0f)
-	{
-		Vector3 target = p;
-
-		target.x += 0.8f;
-		target.z += 0.8f;
-
-		ACTOR::TELEPORT_ACTOR(g_herbertActor, &target, false, false, false);
-	}
-
-	if (g_herbertCheckAt != 0 && _Now >= g_herbertCheckAt)
-	{
-		g_herbertCheckAt = 0;
-
-		Log(std::string("herbert: speech playing=") + (AUDIO::IS_ANY_SPEECH_PLAYING(g_herbertActor) ? "yes" : "no") + ", ambient=" + (AUDIO::IS_AMBIENT_SPEECH_PLAYING((int)g_herbertActor) ? "yes" : "no"));
-	}
-
-	if (_Now >= g_herbertNextLine && g_herbertLines < 4)
-	{
-		HerbertSpeak();
-
-		g_herbertLines++;
-		g_herbertNextLine = _Now + 3500;
-	}
-}
 
 static std::string AnimalKey(const std::string& _Animal)
 {
@@ -6141,16 +6063,105 @@ static void Announce(const std::string& _Title, const std::string& _Text, bool _
 // v6.1 beta 2: Fame / Honor / Cash fillers survive a checkpoint reload. The game restores the stats of its last checkpoint when a
 // mission fails or the player reloads, which silently took back an Honor +20 that arrived after that checkpoint (seen in test:
 // honor 0 -> 20 from the item, a failed mission, then 20 -> 0 on the reload). Every grant since the last load is remembered; when
-// a load finishes and the stat is below what it was right after the grant, the grants are given again.
-struct StatGrant { int id; float amount; float after; };
+// a load finishes, the grants are given again only if the stat is back EXACTLY where it was right before the first of them.
+// v7.1 fix (tester: money handed out twice after a cab ride and a reload): the old rule "below the value right after the
+// grant" also fired when the player had simply spent money (or lost honor) since, and the re-grant was remembered as a new
+// grant, so every later load paid out again.
+struct StatGrant { int id; float amount; float before; };
 static std::vector<StatGrant> g_grantsSinceLoad;
 
-static void GrantStat(int _Id, float _Amount)
+static void GrantStat(int _Id, float _Amount, float _Before = -1.0e9f)
 {
+	float before = (_Before > -1.0e8f) ? _Before : StatGet(_Id);
+
 	if (_Id == 0) { CashAddCommand((int)_Amount); }
 	else { StatChangeCommand("add", std::string(_Id == 1 ? "honor " : "fame ") + std::to_string((int)_Amount)); }
 
-	g_grantsSinceLoad.push_back({ _Id, _Amount, StatGet(_Id) });
+	g_grantsSinceLoad.push_back({ _Id, _Amount, before });
+}
+
+// v8.2 (tester: Chewing Tobacco received, then a save loaded, and it was gone): consumables get the same treatment. The game
+// only knows satchel items by a hash, so the hash is learned by counting the satchel before and after the item is added. After
+// a load, an item whose count is back exactly where it was before the first grant is given again.
+// v8.5: counted by NAME. v8.3/v8.4 walked the satchel with ACTOR_GET_ITEM_CRC_AT_INDEX(player, i) and GET_ITEM_COUNT(player, crc),
+// but the game's scripts call them (index, actor) and GET_ITEM_COUNT(name, actor): the walk found nothing ("not found in the
+// satchel afterwards" for every consumable in the Dec 19 playtest), so nothing was ever given back after a load.
+struct ItemGrant { std::string name; std::string internal; int before; };
+static std::vector<ItemGrant> g_itemGrantsSinceLoad;
+
+static int ItemCountByName(const std::string& _Internal)
+{
+	return Invoke<0xD91ED898, int>(_Internal.c_str(), ACTOR::GET_PLAYER_ACTOR(-1));   // INVENTORY::GET_ITEM_COUNT(name, actor)
+}
+
+static void GiveConsumable(const std::string& _Name, const std::string& _Internal, int _Count, int _Before = -1)
+{
+	int had = ItemCountByName(_Internal);
+
+	int result = INVENTORY::ADD_ITEM(_Internal.c_str(), ACTOR::GET_PLAYER_ACTOR(-1), _Count);
+
+	int now = ItemCountByName(_Internal);
+
+	Log("consumable: " + _Name + " (" + _Internal + ") x" + std::to_string(_Count) + " added, result " + std::to_string(result)
+		+ ", count " + std::to_string(had) + " -> " + std::to_string(now));
+
+	if (had >= 0 && had < 1000) { g_itemGrantsSinceLoad.push_back({ _Name, _Internal, _Before >= 0 ? _Before : had }); }
+}
+
+// v8.5: undo the weapon locks older builds set when they took a picked-up gun away (the lock seems to be kept in the save).
+// A locked gun is given to no one: mission enemies who should carry it spawn unarmed. Unlocked again here, at the start and
+// after every load: the Cattleman and the Carbine Repeater (the game unlocks both in the first missions, and they are the guns
+// that were seen locked), and any gun the plugin took away this session. Unlocking gives John nothing; shops stay blocked.
+static void RepairWeaponLocks(const char* _Reason)
+{
+	std::set<int> ids = g_strayLocked;
+	ids.insert((int)WEAPON_REVOLVER_Cattleman);
+	ids.insert((int)WEAPON_REPEATER_Carbine);
+
+	std::string fixed;
+
+	for (int id : ids)
+	{
+		if (WEAPON::IS_WEAPONENUM_LOCKED((WeaponModel)id))
+		{
+			WEAPON::SET_WEAPONENUM_LOCKED((WeaponModel)id, false);
+
+			fixed += " " + WeaponLabel((WeaponModel)id);
+		}
+	}
+
+	if (!fixed.empty()) { Log(std::string("weapon locks repaired (") + _Reason + "):" + fixed); }
+}
+
+static void ItemGrantReload()
+{
+	std::vector<ItemGrant> grants;
+	grants.swap(g_itemGrantsSinceLoad);   // the list starts over at every load
+
+	std::set<std::string> done;
+
+	for (const ItemGrant& first : grants)
+	{
+		if (!done.insert(first.internal).second) { continue; }
+
+		int total = 0;
+
+		for (const ItemGrant& g : grants) { if (g.internal == first.internal) { total++; } }
+
+		int now_count = ItemCountByName(first.internal);
+
+		if (now_count == first.before)
+		{
+			Log("item grants: load took back " + std::to_string(total) + " x " + first.name + " (back to " + std::to_string(now_count) + "): giving again");
+
+			for (int i = 0; i < total; i++) { GiveConsumable(first.name, first.internal, 1, first.before); }
+		}
+		else
+		{
+			Log("item grants: " + first.name + " count is " + std::to_string(now_count) + " after the load (was " + std::to_string(first.before)
+				+ " before the grant): the save kept it, nothing given");
+		}
+	}
 }
 
 static void StatGrantReloadTick()
@@ -6174,23 +6185,33 @@ static void StatGrantReloadTick()
 
 	for (int id : { 0, 1, 3 })
 	{
-		float lastAfter = 0.0f, total = 0.0f;
+		float firstBefore = 0.0f, total = 0.0f;
 		bool any = false;
 
-		for (const StatGrant& g : grants) { if (g.id == id) { lastAfter = g.after; total += g.amount; any = true; } }
+		for (const StatGrant& g : grants) { if (g.id == id) { if (!any) { firstBefore = g.before; } total += g.amount; any = true; } }
 
 		if (!any) { continue; }
 
 		float now_value = StatGet(id);
+		std::string what = id == 0 ? "cash" : (id == 1 ? "honor" : "fame");
 
-		if (now_value < lastAfter - 0.5f)
+		if (std::fabs(now_value - firstBefore) < 0.5f)
 		{
-			Log("stat grants: load took back AP " + std::string(id == 0 ? "cash" : (id == 1 ? "honor" : "fame")) + " (now "
-				+ std::to_string(now_value) + ", was " + std::to_string(lastAfter) + " after the grant): giving " + std::to_string(total) + " again");
+			Log("stat grants: load took back AP " + what + " (back to " + std::to_string(now_value) + ", the value before the grant): giving "
+				+ std::to_string(total) + " again");
 
-			GrantStat(id, total);
+			GrantStat(id, total, firstBefore);   // remembered with the same "before", so a second reload is handled the same way
+		}
+		else
+		{
+			Log("stat grants: " + what + " is " + std::to_string(now_value) + " after the load (was " + std::to_string(firstBefore)
+				+ " before the grant): the save kept the grant, nothing given");
 		}
 	}
+
+	ItemGrantReload();
+
+	RepairWeaponLocks("load");
 }
 
 static void ApplyApItem(const std::string& _Item, const std::string& _Sender)
@@ -6259,6 +6280,8 @@ static void ApplyApItem(const std::string& _Item, const std::string& _Sender)
 
 
 	// v6.2: Fame / Honor +50 (GrantStat gives them again if a checkpoint reload takes them back)
+	if (_Item == "Seth Missions Gate") { g_sethGateReceived = true; Announce(_Item, from, true); Log("seth gate received"); return; }   // v7.1
+	if (_Item == "Bounty License") { g_bountyLicenseReceived = true; Announce(_Item, from, true); Log("bounty license received"); return; }   // v8.3
 	if (_Item == "Fame +50") { GrantStat(3, 50.0f); ApBig("Fame +50", from); ApSound("HUD_NOTORIETY_MASTER"); return; }
 	if (_Item == "Honor +50") { GrantStat(1, 50.0f); ApBig("Honor +50", from); ApSound("HUD_HONOR_MASTER"); return; }
 
@@ -6272,9 +6295,7 @@ static void ApplyApItem(const std::string& _Item, const std::string& _Sender)
 
 		if (c != CONSUMABLES.end())
 		{
-			int result = INVENTORY::ADD_ITEM(c->second.c_str(), ACTOR::GET_PLAYER_ACTOR(-1), 1);
-
-			Log("consumable: " + _Item + " (" + c->second + ") added, result " + std::to_string(result));
+			GiveConsumable(_Item, c->second, 1);
 
 			Announce(_Item, from, false);
 
@@ -6303,13 +6324,13 @@ static void ApplyApItem(const std::string& _Item, const std::string& _Sender)
 	if (_Item == "Lawmen Posse Trap") { QueueTrap("posse", "The Law Is Coming", ""); return; }
 	if (_Item == "Dead Eye Drain Trap") { QueueTrap("deadeyedrain", "", ""); return; }   // one alert only ("Dead Eye Drained")
 	if (_Item == "Drunk Trap") { QueueTrap("drunk 30", "Somebody Spiked Your Drink", ""); return; }
-	if (_Item == "Slow Motion Trap") { QueueTrap("slowmo 8", "Time Slows Down", ""); return; }
+	if (_Item == "Slow Motion Trap") { QueueTrap("slowmo 10", "Time Slows Down", ""); return; }
 	if (_Item == "Stampede Trap") { QueueTrap("stampede", "The Ground Is Shaking", ""); return; }
 	if (_Item == "Out of Bullets Trap") { QueueTrap("outofbullets", "Your Gunbelt Feels Light", ""); return; }
 	if (_Item == "Lightning Storm Trap") { QueueTrap("lightning", "Bolt From the Sky", ""); return; }
 	if (_Item == "Duel Trap") { QueueTrap("duel", "A Challenger Approaches...", ""); return; }
 	// v6.4: the Herbert Moon trap was taken out (his lines never played in game). Older seeds can still send it: it becomes the
-	// drunk trap. The "herbert" test command is left in for later experiments.
+	// drunk trap.
 	if (_Item == "Herbert Moon Trap") { QueueTrap("drunk 30", "Somebody Spiked Your Drink", ""); return; }
 
 	Log("ap item: unknown item '" + _Item + "'");
@@ -6372,8 +6393,6 @@ static bool UseSeed(const std::string& _Seed)
 	g_sentLoaded = false;
 	g_received.clear();
 	g_receivedLoaded = false;
-	g_shopDone.clear();
-	g_shopDoneLoaded = false;
 	g_prevMiss = -1;
 	g_prevRcmc = -1;
 
@@ -6435,7 +6454,7 @@ static void ShowTally()
 	// v7.0: the help text breaks (stray symbols after the last entry) once it gets long: ~680 characters / 44 colour tags in
 	// v6.4, still at ~550 / 31. So: no "Archipelago" title and no Items / Cash / Traps lines (tester), separators without a tag
 	// of their own (each number is already white), and past TALLY_MAX_LEN characters or TALLY_MAX_TAGS tags the rest is plain.
-	static const size_t TALLY_MAX_LEN = 420;   // v7.0 test: 517 characters / 29 tags still broke
+	static const size_t TALLY_MAX_LEN = 440;   // v7.0 test: 517 characters / 29 tags still broke
 	static const int TALLY_MAX_TAGS = 24;
 	static const std::set<std::string> SKIP = { "Items received", "Cash received", "Traps survived" };
 
@@ -6450,9 +6469,32 @@ static void ShowTally()
 		entries.push_back({ "(connect the client for totals)", "" });
 	}
 
+	// v7.1 (tester): the title is back as "Archipelago NN%" (all checks done), and the All checks entry is gone.
+	std::string percent;
+
+	for (const auto& e : entries)
+	{
+		size_t slash = e.second.find('/');
+
+		if (e.first == "All checks" && slash != std::string::npos)
+		{
+			int done = std::atoi(e.second.substr(0, slash).c_str()), total = std::atoi(e.second.substr(slash + 1).c_str());
+
+			if (total > 0) { percent = std::to_string(done * 100 / total) + "%"; }
+		}
+	}
+
+	entries.erase(std::remove_if(entries.begin(), entries.end(), [](const std::pair<std::string, std::string>& e) { return e.first == "All checks"; }), entries.end());
+
 	std::string text;
 	int tags = 0;
 	bool colour = g_tallyColor;
+
+	if (!percent.empty())
+	{
+		text = g_tallyColor ? "<0xE8C878>Archipelago <0xFFFFFF>" + percent : "Archipelago " + percent;
+		tags = g_tallyColor ? 2 : 0;
+	}
 
 	for (const auto& entry : entries)
 	{
@@ -6488,8 +6530,25 @@ static void ShowTally()
 	Log("tally: " + text);
 }
 
+// v8.1: true when the player's normal saves were in place at game start. The items file then only counts while a client keeps
+// it fresh (the client touches it every few seconds), so a file left behind by an earlier session can't switch the
+// randomizer on over a normal save.
+static bool g_normalSaves = false;
+
 static void ApItemsTick()
 {
+	if (g_normalSaves)
+	{
+		std::error_code error;
+		auto written = std::filesystem::last_write_time(ITEMS_PATH, error);
+
+		if (error || std::filesystem::file_time_type::clock::now() - written > std::chrono::seconds(90)) { return; }
+
+		Log("a client is connected: Archipelago is on");
+
+		g_normalSaves = false;
+	}
+
 	std::ifstream in(ITEMS_PATH);
 
 	if (!in) { return; }
@@ -6527,6 +6586,13 @@ static void ApItemsTick()
 	long long appliedBefore = applied;
 	bool modeBefore = g_apMode;
 
+	// v8.2 (tester): items are only handed over inside a running game. At the main menu, on a loading screen or in a cutscene
+	// they wait in the file: tonics, medicine and Max Ammo given there were lost (the game had no inventory to put them in),
+	// which is what happened to everything that was waiting when a new game was started.
+	static bool s_saidWaiting = false;
+	bool canGive = GAME::GET_GAME_STATE() == 3 && !CUTSCENE::CUTSCENE_MANAGER_IS_CUTSCENE_PLAYING()
+		&& !HEALTH::IS_ACTOR_DEAD(ACTOR::GET_PLAYER_ACTOR(-1));
+
 	g_itemsThisTick = 0;
 	bool vanillaBefore = g_vanillaWeapons;
 
@@ -6557,6 +6623,8 @@ static void ApItemsTick()
 			else if (rest == "honor_ranks off") { g_honorRanks = 0; }
 			if (rest == "found_popups off") { g_foundPopups = false; } else if (rest == "found_popups on") { g_foundPopups = true; }
 			if (rest == "outfits on") { g_outfitItems = true; } else if (rest == "outfits off") { g_outfitItems = false; }
+			if (rest == "seth_gate on") { g_sethGateOn = true; } else if (rest == "seth_gate off") { g_sethGateOn = false; }
+			if (rest == "bounty_license on") { g_bountyLicenseOn = true; } else if (rest == "bounty_license off") { g_bountyLicenseOn = false; }
 
 			if (rest == "weapon_mode vanilla") { g_vanillaWeapons = true; }
 			else if (rest.rfind("weapon_mode ", 0) == 0) { g_vanillaWeapons = false; }
@@ -6584,7 +6652,19 @@ static void ApItemsTick()
 			if (o != OUTFIT_INTERNAL.end()) { g_receivedOutfits.insert(o->second); }
 		}
 
+		if (item == "Seth Missions Gate") { g_sethGateReceived = true; }
+		if (item == "Bounty License") { g_bountyLicenseReceived = true; }
+
 		if (index <= applied) { continue; }
+
+		if (!canGive)
+		{
+			if (!s_saidWaiting) { Log("ap items: waiting for the game (menu, loading screen or cutscene) before giving item #" + std::to_string(index)); s_saidWaiting = true; }
+
+			continue;
+		}
+
+		s_saidWaiting = false;
 
 		Log("ap item #" + std::to_string(index) + ": " + item + (sender.empty() ? "" : " from " + sender));
 
@@ -6641,18 +6721,35 @@ void Application::Initialize(HMODULE _Module)
 {
 	ScriptRegister(_Module, []
 	{
-		Log("script v7.0 Beta 3.0 started");
-
-			LoadMissionTable();
+		Log("script v8.5 (after Beta 4.2) started");
 
 		LoadApMaps();
+
+		// v8.1: commands left over from an earlier session are thrown away (tester: a DeathLink that arrived after the game was
+		// closed blew John up as soon as the next game started)
+		std::remove(IN_PATH);
+
+		// v8.1: the client records which saves are in place (rdr1_ap_saves\state.txt). With the player's NORMAL saves in place
+		// and no client connected, the plugin stays out of the way: it used to resume the last multiworld on a normal save and
+		// gave its guns and outfits, set its Dead Eye level and locked its missions there (tester). It still wakes up as soon
+		// as a client writes the items file.
+		bool& normalSaves = g_normalSaves;
+
+		{
+			std::ifstream state("rdr1_ap_saves\\state.txt");
+			std::string line;
+
+			normalSaves = std::getline(state, line) && Trim(line).rfind("ap ", 0) != 0;
+		}
+
+		if (normalSaves) { Log("normal saves are in place (rdr1_ap_saves\\state.txt): the last multiworld is not resumed"); }
 
 		{
 			// v5.22: resume the last multiworld (offline play still follows its rules and records its checks)
 			std::ifstream last("rdr1_ap_lastseed.txt");
 			std::string seed;
 
-			if (std::getline(last, seed) && !Trim(seed).empty())
+			if (!normalSaves && std::getline(last, seed) && !Trim(seed).empty())
 			{
 				UseSeed(Trim(seed));
 
@@ -6663,7 +6760,7 @@ void Application::Initialize(HMODULE _Module)
 			}
 		}
 
-		ApSay(Tag("red", "Red Dead Redemption") + " randomizer Beta 3.0 loaded");
+		ApSay(Tag("red", "Red Dead Redemption") + " randomizer Beta 4.2 loaded");
 
 		ULONGLONG nextBeat = 0;
 		ULONGLONG nextPoll = 0;
@@ -6768,6 +6865,8 @@ void Application::Initialize(HMODULE _Module)
 				// 1122126072 (1 loss, 4 wins seen). One win = one check. Prototype: logged only; the client will count them.
 				static bool filletInit = false;
 				static int lastNote = 0;
+				static ULONGLONG filletPendingUntil = 0;   // v7.1: a round was won; the game win is the payout
+				static int filletMoney = 0;
 
 				int note = JOURNAL::GET_LAST_NOTE_OBJECTIVE();
 
@@ -6782,27 +6881,51 @@ void Application::Initialize(HMODULE _Module)
 
 					if (note == 1616807014)
 					{
-						// v6.2: every won game is a check: the first "Five Finger Fillet: Win N" (1-5) not sent yet, so checks
-						// sent by hand or before a reload are never sent twice and none is skipped.
+						// v7.1: this objective shows when a ROUND is won (and stays the same for the next round), so it only arms the
+						// check. The game itself is won when the payout lands (tester: bet 5 -> +10 about 15 s after the last round).
+						if (filletPendingUntil == 0)
+						{
+							filletMoney = (int)StatGet(0);
+							Log("five finger fillet: round won, waiting for the payout (money " + std::to_string(filletMoney) + ")");
+						}
+
+						filletPendingUntil = GetTickCount64() + 120000;
+					}
+					else if (note == 1122126072)
+					{
+						Log("MINIGAME LOSS (five finger fillet)");
+						filletPendingUntil = 0;
+					}
+				}
+
+				if (filletPendingUntil != 0)
+				{
+					int money = (int)StatGet(0);
+
+					if (money > filletMoney)
+					{
+						// every won game is a check: the first "Five Finger Fillet: Win N" (1-5) not sent yet
+						filletPendingUntil = 0;
 						LoadSentChecks();
 
-						for (int n = 1; n <= 5; n++)
+						for (int n = 1; n <= (std::min)(5, g_minigameWins); n++   /* sweep 2026-12-17: only the win checks this seed has */)
 						{
 							std::string loc = "Five Finger Fillet: Win " + std::to_string(n);
 
 							if (!g_sentChecks.count(loc))
 							{
-								Log("MINIGAME WIN: Five Finger Fillet -> " + loc);
-
+								Log("MINIGAME WIN: Five Finger Fillet -> " + loc + " (payout " + std::to_string(filletMoney) + " -> "
+									+ std::to_string(money) + ")");
 								SendCheck(loc);
-
 								break;
 							}
 						}
 					}
-					else if (note == 1122126072)
+					else
 					{
-						Log("MINIGAME LOSS (five finger fillet, prototype)");
+						if (money < filletMoney) { filletMoney = money; }   // a new bet: keep the lowest point
+
+						if (GetTickCount64() > filletPendingUntil) { Log("five finger fillet: no payout, not a win"); filletPendingUntil = 0; }
 					}
 				}
 			}
@@ -6912,7 +7035,6 @@ void Application::Initialize(HMODULE _Module)
 
 				StatGrantReloadTick();
 				TrapQueueTick(now);
-				HerbertTick(now);
 
 				for (size_t i = 0; i < g_delayed.size();)
 				{
@@ -7132,18 +7254,8 @@ void Application::Initialize(HMODULE _Module)
 						{
 							std::string arg = Trim(command.substr(9));
 
-							if (arg == "reset")
-							{
-								g_shopDone.clear();
-								std::remove(SHOP_DONE_PATH);
-								Log("shoprules: bought-slot record cleared");
-							}
-							else
-							{
-								g_shopRules = arg == "1";
-								g_shopActive = -1;
-								Log(std::string("shoprules: ") + (g_shopRules ? "on" : "off"));
-							}
+							g_shopRules = arg == "1";
+							Log(std::string("shoprules: ") + (g_shopRules ? "on" : "off"));
 						}
 						else if (command == "shopclear")
 						{
@@ -7228,13 +7340,8 @@ void Application::Initialize(HMODULE _Module)
 						g_apMode = Trim(command.substr(7)) == "1";
 						ApModeChanged();
 					}
-					else if (command == "herbert") { HerbertCommand(); }
 					else if (command == "lightning") { LightningCommand(); }
 					else if (command == "duel" || command == "duelprobe") { DuelCommand(); }
-					else if (command.rfind("herbertvoice ", 0) == 0) { g_herbertVoice = Trim(command.substr(13)); if (g_herbertVoice == "none") { g_herbertVoice.clear(); } Log("herbert: voice set to '" + g_herbertVoice + "'"); }
-					else if (command == "herbertmode string" || command == "herbertmode context") { g_herbertContext = command == "herbertmode context"; Log(std::string("herbert: ") + (g_herbertContext ? "context" : "string") + " lines"); }
-					else if (command.rfind("herbertsay", 0) == 0) { g_herbertForcedLine = command.size() > 11 ? Trim(command.substr(11)) : std::string(); Log("herbert: line set to '" + g_herbertForcedLine + "'"); }
-					else if (command == "herbertvisible 1" || command == "herbertvisible 0") { g_herbertVisible = command == "herbertvisible 1"; }
 					else if (command.rfind("found ", 0) == 0) { FoundPopup(command.substr(6)); }
 					else if (command == "sounds 1" || command == "sounds 0") { g_sounds = command == "sounds 1"; }
 					else if (command == "tallycolor 1" || command == "tallycolor 0") { g_tallyColor = command == "tallycolor 1"; Log(std::string("tally colours ") + (g_tallyColor ? "on" : "off")); }
@@ -7254,6 +7361,38 @@ void Application::Initialize(HMODULE _Module)
 					{
 						ACTOR::SET_PLAYER_DEADEYE_POINTS(ACTOR::GET_PLAYER_ACTOR(-1), 0.0f, true);
 						ApBig("Dead Eye Drained", "");
+					}
+					else if (command == "strangersync")
+					{
+						// sends every story mission and stranger story the game's tables show as finished and that was not sent
+						LoadSentChecks();
+
+						int missionState[58];
+
+						if (ReadMissionTable(missionState))
+						{
+							for (int id = 1; id <= 57; id++)
+							{
+								if ((missionState[id] == 3 || missionState[id] == 4) && !g_sentChecks.count(STORY_MISSION_BY_ID[id]))
+								{
+									Log(std::string("strangersync: ") + STORY_MISSION_BY_ID[id] + " is finished in this save and was not sent");
+
+									SendCheck(STORY_MISSION_BY_ID[id]);
+								}
+							}
+						}
+
+						for (int i = 0; i < STRANGER_STORY_COUNT; i++)
+						{
+							std::string location = STRANGER_STORIES[i].location;
+
+							if (StrangerStoryState(i) == 6 && !g_sentChecks.count(location) && location != "Remember My Family")
+							{
+								Log("strangersync: " + location + " is finished in this save and was not sent");
+
+								SendCheck(location);
+							}
+						}
 					}
 					else if (command.rfind("sendcheck ", 0) == 0)
 					{
@@ -7432,7 +7571,7 @@ void Application::Initialize(HMODULE _Module)
 
 						Say("Stat range " + std::to_string(n) + ", press End to recalibrate");
 					}
-					else if (command == "loadmissions" || command.rfind("missionend", 0) == 0 || command.rfind("mission ", 0) == 0)
+					else if (command.rfind("missionend", 0) == 0 || command.rfind("mission ", 0) == 0)
 						{
 							MissionCommand(command);
 						}
@@ -7557,7 +7696,7 @@ void Application::Initialize(HMODULE _Module)
 			{
 				nextShopWatch = now + 250;
 
-				ShopTick2();   // v5.23: every town; the Armadillo-only ShopRulesTick is kept for reference but no longer runs
+				ShopTick();   // v5.23: every town
 
 				// removals queued by the shop code (gear by name, weapons by index)
 				GearRemovalTick();

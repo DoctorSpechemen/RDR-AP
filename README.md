@@ -2,7 +2,7 @@
 <img width="586" height="322" alt="image" src="https://github.com/user-attachments/assets/ed496406-511e-4a3a-85d8-578699d2ce7b" />
 
 
-APWorld + RedHook plugin (v8.2) + client for Red Dead Redemption 1 on PC. The Undead Nightmare DLC is not part of it for now, this will most likely change in the future.
+APWorld + RedHook plugin (v8.5) + client for Red Dead Redemption 1 on PC. The Undead Nightmare DLC is not part of it for now, this will most likely change in the future.
 
 > [!CAUTION]
 > This is a beta. The client swaps your save files while you play and backs up your normal saves automatically
@@ -23,8 +23,9 @@ APWorld + RedHook plugin (v8.2) + client for Red Dead Redemption 1 on PC. The Un
 - Red Dead Redemption (PC, Steam) and [Archipelago](https://github.com/ArchipelagoMW/Archipelago/releases) 0.6.0 or newer.
 - [RedHook](https://www.nexusmods.com/reddeadredemption/mods/192) installed in the game folder.
 - The [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). Most PCs already have it.
-- From the release download: `RDR-AP.red`, `rdr1_ap_hashmap.txt`, `rdr1_ap_scriptmap.txt` (copy all three into the game
-  folder, next to `RDR.exe`) and `rdr1.apworld` (Archipelago Launcher > **Install APWorld**).
+- The release download. It has two folders:
+  - **1 - Game folder:** copy the three files into the game folder, next to `RDR.exe`.
+  - **2 - Archipelago:** install `rdr1.apworld` (Archipelago Launcher > **Install APWorld**) and edit the YAML.
 
 ## Turn off cloud saves (do this once)
 > [!WARNING]
@@ -78,7 +79,9 @@ If the game ever misses a check, type `/sendcheck <name>` in the client. Part of
   Every trap shows a warning first and fires 3-5 seconds later.
 - **DeathLink** with themed cowboy death messages. Like some high noon references and other fun things. An incoming
   DeathLink blows John up with an explosion at his feet.
-- A **PopTracker pack** (`RDR-AP_PopTracker.zip`, a separate download on the release page) that tracks your checks and items automatically.
+- **Bounty License** (when bounties are on): bounties need it before they count.
+- **Two trackers:** type `/tracker` in the client for a map tracker in your browser that connects by itself, or use the
+  **PopTracker pack** (`RDR-AP_PopTracker.zip`, a separate download).
 - **A separate save per multiworld**, and the mod's own progress per multiworld (`rdr1_ap_seeds\<seed>\`).
 
 ## What sends a check
@@ -95,9 +98,10 @@ If the game ever misses a check, type `/sendcheck <name>` in the client. Part of
 | Honor ranks | reaching Honest Joe, Peacemaker and Hero, or (your choice in the YAML) Rustler, Road Agent and Desperado | 3 |
 | Shops | gear, maps, guns and outfits, once per item in any shop that sells it. A gun you receive from Archipelago sends its shop check too, since the shop won't sell a gun you own | 32 |
 
-When logic expects some checks:
+Checks are placed where the game opens them. A few that open later than you might expect:
 - **Reyes' Rebels kills:** after "An Appointed Time" (they are allies before it).
 - **Liar's Dice wins:** once Seth's missions open. **Arm Wrestling wins:** once Mexico opens.
+- **Fort Mercer hideout:** after the raft to Mexico. **Gaptooth Breach hideout:** after the Irish missions.
 
 ## What is not allowed / not counted
 - Guns and gear you pick up or buy without having received them from Archipelago are taken away after 5 seconds
@@ -112,9 +116,10 @@ When logic expects some checks:
 ## In-game keys
 - **F9**: Archipelago tally of your checks, by category (stays up 30 seconds; press F9 again to close it).
 
-## PopTracker
-Install [PopTracker](https://github.com/black-sliver/PopTracker/releases) 0.18 or newer, put `RDR-AP_PopTracker.zip` in its
-`packs` folder, open it and click the **AP** button to connect with your slot name.
+## Trackers
+- **Map tracker:** type `/tracker` in the client. It opens in your browser and connects by itself.
+- **PopTracker:** install [PopTracker](https://github.com/black-sliver/PopTracker/releases) 0.18 or newer, put
+  `RDR-AP_PopTracker.zip` in its `packs` folder, open it and click the **AP** button to connect with your slot name.
 
 ## Known beta issues
 - The rank cut-offs for Gunslinger, Legend, Peacemaker, Hero and the bad honor ranks are best guesses from the ranks seen in play; the

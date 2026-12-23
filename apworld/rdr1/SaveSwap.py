@@ -1,4 +1,4 @@
-"""Separate Archipelago saves for Red Dead Redemption (PC). ALPHA.
+"""Separate Archipelago saves for Red Dead Redemption (PC).
 
 The game always reads Documents/Rockstar Games/Red Dead Redemption/Profiles/<id>/RDR2SAVE*.SAV. Instead of hooking the game,
 the client SWAPS those files while the game is closed:
@@ -6,6 +6,7 @@ the client SWAPS those files while the game is closed:
   /saves ap       your normal saves are backed up, then this multiworld's own saves are put in place (empty = new game)
   /saves vanilla  this multiworld's saves are stored in its folder, then your normal saves come back
   /saves          show which set is in place
+  /clearsaves     move old multiworlds' saves and old backups into rdr1_ap_saves/_cleared (nothing is deleted)
 
 Nothing is ever deleted without a copy first: every swap also leaves a timestamped backup in
 <game folder>/rdr1_ap_saves/_backups/. Turn Rockstar cloud saves off for RDR1 while using this, or the launcher may sync the
@@ -42,6 +43,55 @@ def save_files(folder: str) -> typing.List[str]:
     if not os.path.isdir(folder):
         return []
     return [f for f in os.listdir(folder) if f.upper().startswith(SAVE_PATTERNS) and f.upper().endswith(".SAV")]
+
+
+def carry_over(old_game_dir: str, new_game_dir: str) -> str:
+    """The game folder was changed with /gamedir. If saves were already swapped using the old folder (it was set wrong when
+    the client connected) and the new folder has no swap of its own, move that swap folder over, so the record of which
+    saves are where (and the normal saves put aside) stays with the game. Nothing is deleted; it is moved as a whole."""
+    old, new = os.path.join(old_game_dir, "rdr1_ap_saves"), os.path.join(new_game_dir, "rdr1_ap_saves")
+    if not os.path.isfile(os.path.join(old, "state.txt")) or os.path.exists(new) or game_running():
+        return ""
+    try:
+        shutil.move(old, new)
+    except OSError as e:
+        return f"Could not move {old} to {new} ({e}). Your normal saves are in {os.path.join(old, '_vanilla')}."
+    return f"Moved the save swap folder from {old} to {new}."
+
+
+def clear_old_saves(game_dir: str, keep_seed: str = "", keep_backups: int = 3) -> str:
+    """/clearsaves: move every other multiworld's saves, and all but the newest backups, into
+    rdr1_ap_saves/_cleared/<date>. Nothing is deleted. Never touched: the normal saves set aside (_vanilla), the saves in
+    the profile folder, the multiworld whose saves are in place, and keep_seed (the one the client is connected to)."""
+    root = os.path.join(game_dir, "rdr1_ap_saves")
+    if not os.path.isdir(root):
+        return "No Archipelago saves found."
+    if game_running():
+        return "Close the game first: saves can only be moved while it is not running."
+    state = SaveSwap(game_dir).state()
+    keep = {"_vanilla", "_backups", "_cleared", keep_seed, state[3:] if state.startswith("ap ") else ""}
+    seeds = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and d not in keep)
+    backup_root = os.path.join(root, "_backups")
+    backups = sorted(d for d in os.listdir(backup_root) if os.path.isdir(os.path.join(backup_root, d))) \
+        if os.path.isdir(backup_root) else []
+    old_backups = backups[:-keep_backups] if keep_backups else backups
+    if not seeds and not old_backups:
+        return "Nothing to clear."
+    dest = os.path.join(root, "_cleared", time.strftime("%Y%m%d-%H%M%S"))
+    moved_seeds = moved_backups = 0
+    try:
+        for d in seeds:
+            os.makedirs(dest, exist_ok=True)
+            shutil.move(os.path.join(root, d), os.path.join(dest, d))
+            moved_seeds += 1
+        for d in old_backups:
+            os.makedirs(os.path.join(dest, "_backups"), exist_ok=True)
+            shutil.move(os.path.join(backup_root, d), os.path.join(dest, "_backups", d))
+            moved_backups += 1
+    except OSError as e:
+        return f"Stopped after moving {moved_seeds} multiworld(s) and {moved_backups} backup(s): {e}. Nothing was deleted; see {dest}."
+    return (f"Moved the saves of {moved_seeds} old multiworld(s) and {moved_backups} old backup(s) to {dest}. "
+            f"Nothing was deleted: remove that folder yourself once you are sure you don't need them.")
 
 
 class SaveSwap:

@@ -55,7 +55,7 @@ CLUSTERS = [
      ["Crossing the Border"], 3),   # Beta 3.0: Landon's first mission teaches target painting (Dead Eye 3) and needs it
     ("Fortuna's Rebels",
      ["My Sister's Keeper", "Must a Savior Die?"],
-     ["Crossing the Border"], 1),
+     ["Landon Ricketts"], 1),   # 0.6.7: the game starts Luisa's missions only after "Landon Ricketts Rides Again" (game scripts)
     ("De Santa's Downfall",
      ["Cowards Die Many Times", "Father Abraham", "Captain De Santa's Downfall"],
      ["De Santa's Army", "Landon Ricketts", "Fortuna's Rebels"], 2),
@@ -94,6 +94,26 @@ for _name, _missions, _after, _dead_eye in CLUSTERS:
     CHAPTER_DEAD_EYE[_name] = max([_dead_eye] + [CHAPTER_DEAD_EYE[a] for a in _after])
 FINAL_CLUSTER = "The Last Enemy"
 
+# Beta 3.1: "New Austin Only" goal (shorter runs). Story up to and including the last Irish mission (We Shall Be Together in
+# Paradise, the raft to Mexico); nothing that opens after it (Mexico, West Elizabeth, later chapters) is a location.
+NEW_AUSTIN_CLUSTERS = ["Armadillo Arrival", "MacFarlane Ranch", "Armadillo Law", "West Dickens' Schemes", "The Burning",
+                       "Seth's Graveyard", "Irish and Friends", "Assault on Fort Mercer", "Crossing the Border"]
+NEW_AUSTIN_FINAL_CLUSTER = "Crossing the Border"
+# Beta 3.1: in a New Austin Only run the story is gated once: Seth's first mission ("Exhuming and Other Fine Hobbies") won't
+# start until the "Seth Missions Gate" item arrives (the plugin hides its marker, like Landon's first mission). Everything
+# after Seth in the story needs it too: the Irish, Fort Mercer and the raft.
+SETH_GATE_ITEM = "Seth Missions Gate"
+SETH_GATED_CLUSTERS = {"Seth's Graveyard", "Irish and Friends", "Assault on Fort Mercer", "Crossing the Border"}
+# The gate can be in anyone's world; it is an early item (sphere 1), so a short run is never stuck waiting on it.
+# 0.6.6: bounties need the "Bounty License" item (any player's world, not placed early). Without it the plugin holds the
+# checks of bounties you turn in and sends them when it arrives. Only in the pool when the seed has bounty checks.
+BOUNTY_LICENSE_ITEM = "Bounty License"
+# New Austin stranger stories that can be finished before Mexico (tester). Funny Man and I Know You end later.
+# 0.6.7: Lights, Camera, Action is out: the game only counts it as finished after its last meeting, which needs "An Appointed
+# Time" (game scripts). Who Are You to Judge? stays (it opens after "Liars, Cheats and Other Proud Americans", see STRANGER_GATES).
+NEW_AUSTIN_STRANGERS = {"American Appetites", "California", "Flowers for a Lady", "Jenny's Faith", "Let No Man Put Asunder",
+                        "Water and Honesty", "Who Are You to Judge?"}
+
 # Progressive Dead Eye: 1 Dead Eye, 2 auto lock-on, 3 target painting, 4 fast recovery (the plugin sets the game's flags).
 DEAD_EYE_ITEM = "Progressive Dead Eye"
 DEAD_EYE_LEVELS = 4
@@ -128,6 +148,28 @@ HIDEOUTS = {
     "New Austin": ["Pike's Basin", "Twin Rocks", "Fort Mercer", "Tumbleweed", "Gaptooth Breach"],
     "Nuevo Paraiso": ["Nosalida", "Tesoro Azul"],
 }
+# 0.6.7: where a stranger story or hideout really opens (or, for a story with several meetings, where its LAST meeting opens).
+# From the game's own scripts (each stranger part names the story mission it waits for) and the Red Dead wiki's hideout table.
+# name -> chapter whose rule it uses (the chapter holding that mission; "Ross's Offer" = after "An Appointed Time").
+# Stories not listed open early in their own area. The lists above keep their order (location ids).
+STRANGER_GATES = {
+    "American Appetites": "Armadillo Law",             # last part: Justice in Pike's Basin
+    "Water and Honesty": "Armadillo Law",              # Political Realities in Armadillo
+    "Who Are You to Judge?": "Irish and Friends",      # Liars, Cheats and Other Proud Americans
+    "Funny Man": "De Santa's Army",                    # last part: Empty Promises
+    "Lights, Camera, Action": "Ross's Offer",          # starts after The Sport of Kings, and Liars; last part: An Appointed Time
+    "I Know You": "Ross's Offer",                      # third meeting: An Appointed Time
+    "Poppycock": "De Santa's Army",                    # Civilization, At Any Price
+    "Love is the Opiate": "De Santa's Army",           # Empty Promises
+    "Eva in Peril": "Landon Ricketts",                 # Lucky in Love
+    "Aztec Gold": "Fortuna's Rebels",                  # Must a Savior Die?
+}
+HIDEOUT_GATES = {
+    "Pike's Basin": "Armadillo Law",        # Justice in Pike's Basin
+    "Gaptooth Breach": "Irish and Friends", # Man is Born Unto Trouble
+    "Fort Mercer": "Nuevo Paraiso",         # We Shall Be Together in Paradise (so not part of a New Austin Only run)
+    "Tesoro Azul": "De Santa's Army",       # The Demon Drink
+}
 MAX_GANG_KILLS = 10   # kill checks per gang (one every 5 kills, up to 50)
 
 # Gang kill checks are counted per gang (the plugin reads the actor's faction id), not per hideout.
@@ -139,8 +181,10 @@ GANG_FACTIONS = {
     # them). So their kill checks come after that point in logic: the chapter that follows it (tester).
     "Reyes' Rebels": ("Ross's Offer", 27),
     "Mexican Soldiers": ("Nuevo Paraiso", 16),
-    "Treasure Hunters": ("West Elizabeth", 24),
-    "Cattle Rustlers": ("West Elizabeth", 14),
+    # Beta 3.1 (tester): both are New Austin gangs (Treasure Hunters at Tumbleweed / Gaptooth Breach; "Cattle Rustlers" is
+    # the game's faction for the Bollard Twins gang, Twin Rocks), so they count for the New Austin Only goal too.
+    "Treasure Hunters": ("New Austin", 24),
+    "Cattle Rustlers": ("New Austin", 14),
     "Indian Raiders": ("West Elizabeth", 15),
     "Smugglers": ("West Elizabeth", 26),
     "Bounty Hunters": ("West Elizabeth", 11),
@@ -161,7 +205,7 @@ SHOP_LOCATIONS = {
     "Shop - Sawed-Off Shotgun": "New Austin", "Shop - Springfield Rifle": "New Austin",
     "Shop - Perdido Map": "Nuevo Paraiso", "Shop - Diez Coronas Map": "Nuevo Paraiso", "Shop - Punta Orgullo Map": "Nuevo Paraiso",
     "Shop - Semi-Auto Pistol": "Nuevo Paraiso", "Shop - Bolt Action Rifle": "Nuevo Paraiso", "Shop - Semi-Auto Shotgun": "Nuevo Paraiso",
-    "Shop - LeMat Revolver": "Reyes' Rebellion",
+    "Shop - LeMat Revolver": "Ross's Offer",
     "Shop - Tall Trees Map": "West Elizabeth", "Shop - Great Plains Map": "West Elizabeth", "Shop - Mauser Pistol": "West Elizabeth",
     "Shop - Evans Repeater": "West Elizabeth", "Shop - Carcano Rifle": "West Elizabeth",
     # tailors (Thieves' Landing, Blackwater) and the Escalera general store's bandana
@@ -173,24 +217,24 @@ SHOP_LOCATIONS = {
 LATE_SHOP_LOCATIONS = {"Shop - Bandito Scrap": "Nuevo Paraiso", "Shop - Rebel Scrap": "Nuevo Paraiso"}
 
 # Beta 3.0: fame and honor RANK checks: reaching each title sends a check. Titles from the game's own lists (gamepressure /
-# ireddead). Cut-offs: Greenhorn 1000, Buckaroo 2000, Mercenary 4000, Honest Joe 1500 and Peacemaker 2500 were seen in play;
-# the rest follow the same pattern (fame doubles and is capped at 10000 by the game, honor steps 1000 from 1500, capped at 5000
-# either way). title -> (cut-off, logic area or chapter).
+# ireddead). Cut-offs (the plugin checks them; listed here for reference): Greenhorn 1000, Buckaroo 2000, Mercenary 4000 and
+# Honest Joe 1000 were seen in play; the rest follow the same pattern (1000 / 2000 / 4000 for honor, outlaw mirrored; fame
+# doubles and is capped at 10000 by the game). title -> (cut-off, logic area or chapter).
 FAME_RANKS = {"Greenhorn": (1000, "New Austin"), "Buckaroo": (2000, "New Austin"), "Mercenary": (4000, "Nuevo Paraiso"),
               "Gunslinger": (8000, "West Elizabeth"), "Legend": (10000, "Homecoming")}
-GOOD_HONOR_RANKS = {"Honest Joe": (1500, "New Austin"), "Peacemaker": (2500, "Nuevo Paraiso"), "Hero": (3500, "West Elizabeth")}
-BAD_HONOR_RANKS = {"Rustler": (-1500, "New Austin"), "Road Agent": (-2500, "Nuevo Paraiso"), "Desperado": (-3500, "West Elizabeth")}
+GOOD_HONOR_RANKS = {"Honest Joe": (1000, "New Austin"), "Peacemaker": (2000, "Nuevo Paraiso"), "Hero": (4000, "West Elizabeth")}
+BAD_HONOR_RANKS = {"Rustler": (-1000, "New Austin"), "Road Agent": (-2000, "Nuevo Paraiso"), "Desperado": (-4000, "West Elizabeth")}
 
-# Minigame wins are read from each game's own stats (blackjack per hand, five finger fillet from its win objective); a win
-# sends the first "Win N" not sent yet. Found in the decompiled scripts.
+# Minigame wins are read from each game's own stats (blackjack per hand; five finger fillet from its round-won objective
+# plus the payout that ends a won game); a win sends the first "Win N" not sent yet. Found in the decompiled scripts.
 # Random encounters were removed in beta 2 (not reliable); their location ids stay reserved.
 MAX_RANDOM_ENCOUNTERS = 20
 
 # Minigames: one check per win, up to MAX_MINIGAME_WINS.
 MINIGAMES = ["Poker", "Blackjack", "Liar's Dice", "Five Finger Fillet", "Horseshoes", "Arm Wrestling", "Duels"]
-# Beta 3.0 (tester): Liar's Dice opens after the first Irish mission (Liars, Cheats and Other Proud Americans) and Arm
+# Liar's Dice opens together with Seth's missions (tester, Beta 3.1; 3.0 had it after the first Irish mission) and Arm
 # Wrestling only in Mexico, so their wins sit in that chapter / area in logic. Every other minigame is in New Austin.
-MINIGAME_AREA = {"Liar's Dice": "Irish and Friends", "Arm Wrestling": "Nuevo Paraiso"}
+MINIGAME_AREA = {"Liar's Dice": "Seth's Graveyard", "Arm Wrestling": "Nuevo Paraiso"}
 MAX_MINIGAME_WINS = 5
 
 # Bounties per area.
@@ -243,7 +287,7 @@ EARLY_OUTFITS = ["Outfit: Duster Coat"]
 
 # Fame / Honor +50 are back (beta 2.1): they use the two ids the old +20 items had, and the plugin gives them again if a
 # checkpoint reload takes them back (the reason they were removed in beta 2).
-FILLER_ITEMS = ["Max Ammo", "Dead Eye Refill", "$15 Cash", "$35 Cash", "$55 Cash", "Fame +50", "Honor +50"]
+FILLER_ITEMS = ["Max Ammo", "Dead Eye Refill", "$35 Cash", "$55 Cash", "$75 Cash", "Fame +50", "Honor +50"]
 REMOVED_FILLERS = 0
 # Consumables put straight into the satchel (display name -> the game's internal item name, tested with "additem").
 # They stay in the satchel, so a reload cannot take them back. Their ids come after the traps (appended).
@@ -254,8 +298,7 @@ ALL_FILLERS = FILLER_ITEMS + list(CONSUMABLES)
 FILLER_WEIGHTS = {"Dead Eye Refill": 1}
 FILLER_DEFAULT_WEIGHT = 2
 
-# Fame / honor milestones: removed in beta 2 (ids reserved). Rank checks are planned for beta 3 (fame ranks every 1000,
-# honor ranks at 1500, 2500, ...).
+# Fame / honor milestones: removed in beta 2 (ids reserved); replaced by the rank checks above in Beta 3.0.
 MAX_STAT_MILESTONES = 10
 
 # Animal ambush traps. The plugin also spawns a harmless rabbit with every ambush, for fun.
@@ -280,13 +323,14 @@ LIGHTNING_TRAP = "Lightning Storm Trap"
 EXTRA_TRAPS = [SLOWMO_TRAP, STAMPEDE_TRAP, OUT_OF_BULLETS_TRAP, POSSE_TRAP, HERBERT_TRAP, LIGHTNING_TRAP]   # append only (ids)
 # Beta 3.0: the Herbert Moon trap is out of the pool (his voice lines never played in game). The item keeps its id so older seeds
 # still read, but no new seed places it.
-REMOVED_TRAPS = [HERBERT_TRAP]
+# Beta 4.0: the stampede and lawmen posse traps are out of the pool too (ids kept the same way), and so are the single-animal
+# traps, which were replaced by the random animal ambush long ago.
+REMOVED_TRAPS = [HERBERT_TRAP, STAMPEDE_TRAP, POSSE_TRAP] + ANIMAL_TRAPS
 
 # Beta 3.0: a gunman calls John out and the game's own duel starts (plugin command "duel"). Win it and it counts as a duel win;
 # lose it and John dies (DeathLink goes out). Its id comes after the consumables (ids are append-only).
 DUEL_TRAP = "Duel Trap"
 LATE_TRAPS = [DUEL_TRAP]
-ACTIVE_EXTRA_TRAPS = [t for t in EXTRA_TRAPS if t not in REMOVED_TRAPS] + LATE_TRAPS
 
 # Beta 2.1 bounties: completed wanted-poster bounties, counted in the order you finish them ("Bounty 1", "Bounty 2", ...).
 # The game has 20; logic expects the first 8 in New Austin, the next 8 in Nuevo Paraiso and the last 4 in West Elizabeth.

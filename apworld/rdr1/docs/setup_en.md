@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- [Archipelago](https://github.com/ArchipelagoMW/Archipelago/releases) 0.5.0 or newer
+- [Archipelago](https://github.com/ArchipelagoMW/Archipelago/releases) 0.6.0 or newer
 - Red Dead Redemption on PC (base game; Undead Nightmare is not used)
 - [RedHook](https://www.nexusmods.com/reddeadredemption/mods/192) installed in the game folder
 - From this release: `rdr1.apworld`, `RDR-AP.red`, `rdr1_ap_hashmap.txt`, `rdr1_ap_scriptmap.txt`
@@ -38,4 +38,4 @@
 ## If a check did not send
 
 - Type `/resync` in the client to send everything the game has found again.
-- If the game never noticed it, write `sendcheck <exact location name>` into `rdr1_ap_in.txt` in the game folder and save.
+- If the game never noticed it, type `/sendcheck <check name>` in the client (part of the name is enough, for example `/sendcheck tempest looms`).

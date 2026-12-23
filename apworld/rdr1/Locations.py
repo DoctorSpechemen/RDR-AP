@@ -2,9 +2,10 @@ from typing import Dict, NamedTuple
 
 from BaseClasses import Location
 
-from .Data import (BASE_ID, BOUNTIES, CHALLENGES, CLUSTERS, GAME_NAME, GANG_FACTIONS, HIDEOUTS, MAX_CHALLENGE_RANKS,
-                   MAX_GANG_KILLS, MAX_HAT_TRICKS, MAX_MINIGAME_WINS, MAX_RANDOM_ENCOUNTERS, MAX_STAT_MILESTONES, OLD_MAX_HAT_TRICKS, MAX_BOUNTY_CHECKS, MINIGAMES, MINIGAME_AREA, SHOP_LOCATIONS, LATE_SHOP_LOCATIONS, STRANGERS,
-                   FAME_RANKS, GOOD_HONOR_RANKS, BAD_HONOR_RANKS)
+from .Data import (BAD_HONOR_RANKS, BASE_ID, BOUNTIES, CHALLENGES, CLUSTERS, FAME_RANKS, GAME_NAME, GANG_FACTIONS, GOOD_HONOR_RANKS,
+                   HIDEOUTS, LATE_SHOP_LOCATIONS, MAX_BOUNTY_CHECKS, MAX_CHALLENGE_RANKS, MAX_GANG_KILLS, MAX_HAT_TRICKS,
+                   MAX_MINIGAME_WINS, MAX_RANDOM_ENCOUNTERS, MAX_STAT_MILESTONES, MINIGAME_AREA, MINIGAMES, OLD_MAX_HAT_TRICKS,
+                   SHOP_LOCATIONS, STRANGERS, STRANGER_GATES, HIDEOUT_GATES)
 
 
 class RDRLocation(Location):
@@ -13,8 +14,8 @@ class RDRLocation(Location):
 
 class LocData(NamedTuple):
     code: int
-    category: str  # story, stranger, hideout, gang_kill, hat_trick, minigame, shop
-    area: str      # story: cluster name; everything else: area name
+    category: str  # story, stranger, hideout, gang_kill, hat_trick, minigame, bounty, shop, rank
+    area: str      # story: cluster name; everything else: area name (or the chapter it opens with)
     index: int = 0  # 1-based position inside its group (used by "up to N" options)
     group: str = ""
 
@@ -34,10 +35,10 @@ def _build() -> Dict[str, LocData]:
             add(mission, "story", cluster)
     for area, names in STRANGERS.items():
         for name in names:
-            add(name, "stranger", area)
+            add(name, "stranger", STRANGER_GATES.get(name, area))
     for area, hideouts in HIDEOUTS.items():
         for hideout in hideouts:
-            add(f"{hideout} Hideout: Cleared", "hideout", area, 0, hideout)
+            add(f"{hideout} Hideout: Cleared", "hideout", HIDEOUT_GATES.get(hideout, area), 0, hideout)
     for gang, (area, _faction) in GANG_FACTIONS.items():
         for i in range(1, MAX_GANG_KILLS + 1):
             add(f"{gang}: {i * 5} Kills", "gang_kill", area, i, gang)  # i-th check = 5*i kills (5..50)
@@ -46,8 +47,8 @@ def _build() -> Dict[str, LocData]:
     for game in MINIGAMES:
         for i in range(1, MAX_MINIGAME_WINS + 1):
             add(f"{game}: Win {i}", "minigame", MINIGAME_AREA.get(game, "New Austin"), i, game)
-    # Removed in beta 2 (could not be detected reliably): bounties, challenge ranks, random encounters, fame/honor milestones.
-    # Their ids stay reserved so the ids after them never move.
+    # Removed in beta 2 (could not be detected reliably): per-area bounties (replaced by "Bounty N" below), challenge ranks,
+    # random encounters and fame/honor milestones. Their ids stay reserved so the ids after them never move.
     code += sum(BOUNTIES.values()) + len(CHALLENGES) * MAX_CHALLENGE_RANKS + MAX_RANDOM_ENCOUNTERS
     for name, area in SHOP_LOCATIONS.items():
         add(name, "shop", area)

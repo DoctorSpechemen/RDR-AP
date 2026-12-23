@@ -15,12 +15,13 @@ import rdr_icons
 import ModuleUpdate
 ModuleUpdate.update = lambda *a, **k: None
 
-from worlds.rdr1.Data import AREA_GATES, CLUSTERS, OUTFITS, STORY_LOCKED_OUTFITS, WEAPONS, DEAD_EYE_ITEM, FILLER_ITEMS
+from worlds.rdr1.Data import (AREA_GATES, CLUSTERS, DEAD_EYE_ITEM, NEW_AUSTIN_CLUSTERS, NEW_AUSTIN_STRANGERS, OUTFITS,
+                              SETH_GATE_ITEM, SETH_GATED_CLUSTERS, STORY_LOCKED_OUTFITS, WEAPONS)
 from worlds.rdr1.Items import item_table
 from worlds.rdr1.Locations import location_table
 
 OUT = sys.argv[1]
-VERSION = "0.5.0"
+VERSION = "0.5.3"
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 from worlds.rdr1.Data import CHAPTER_DEAD_EYE
@@ -102,16 +103,21 @@ for o in OUTFITS:
 AREA_OPEN = {"Nuevo Paraiso": ("mexico_open", "Mexico Open", "We Shall Be Together in Paradise", "MX", (196, 120, 60, 255)),
              "West Elizabeth": ("we_open", "West Elizabeth Open", "An Appointed Time", "WE", (70, 120, 70, 255))}
 # Beta 3.0: story points that open a minigame (Liar's Dice after the first Irish mission; Arm Wrestling uses Mexico Open).
-STORY_OPEN = {"dice_open": ("Liar's Dice Open", "Liars, Cheats and Other Proud Americans", "LD", (150, 60, 60, 255))}
+STORY_OPEN = {"dice_open": ("Liar's Dice Open", "You Shall Not Give False Testimony, Except for Profit", "LD", (150, 60, 60, 255))}   # 3.1: opens with Seth
 MINIGAME_GATE = {"Liar's Dice": "dice_open", "Arm Wrestling": "mexico_open"}
 STORY_TOGGLES = [(c, nm, m, l, col) for c, nm, m, l, col in AREA_OPEN.values()] + [(c,) + v for c, v in STORY_OPEN.items()]
 for c, nm, mission, label, color in STORY_TOGGLES:
     items.append({"name": nm, "type": "toggle", "img": f"images/items/{c}.png", "codes": c})
-    icon(os.path.join(OUT, f"images/items/{c}.png"), label, color)
+    rdr_icons.story_icon(os.path.join(OUT, f"images/items/{c}.png"), {"mexico_open": "mexico", "we_open": "we", "dice_open": "dice"}[c])
+# Beta 3.1: the Seth Missions Gate item (New Austin Only goal). Tracked like any item; it sits in the Story Progress row.
+items.append({"name": SETH_GATE_ITEM, "type": "toggle", "img": "images/items/seth_gate.png", "codes": "seth_gate"})
+rdr_icons.story_icon(os.path.join(OUT, "images/items/seth_gate.png"), "seth")
+item_mapping[item_table[SETH_GATE_ITEM].code] = ["seth_gate", "toggle"]
 
 # hidden option counters, set from slot_data (they hide checks that are not in the seed)
 SETTINGS = {"opt_strangers": 1, "opt_hideouts": 1, "opt_shops": 1, "opt_gangkills": 10, "opt_hattricks": 15,
-            "opt_minigames": 5, "opt_bounties": 20, "opt_fame": 1, "opt_honor_good": 1, "opt_honor_bad": 1}
+            "opt_minigames": 5, "opt_bounties": 20, "opt_fame": 1, "opt_honor_good": 1, "opt_honor_bad": 1,
+            "opt_long": 1}   # opt_long = 0 for the New Austin Only goal: everything outside New Austin is hidden
 for c, mx in SETTINGS.items():
     items.append({"name": c, "type": "consumable", "img": "images/items/deadeye.png", "codes": c, "max_quantity": mx})
 
@@ -120,8 +126,12 @@ with open(os.path.join(OUT, "items/items.json"), "w") as f:
 
 # ---------------------------------------------------------------- map
 W, H = 1200, 800
-REGION_BOX = {"West Elizabeth": (40, 40, 560, 380), "New Austin": (40, 420, 700, 760), "Nuevo Paraiso": (740, 420, 1160, 760),
-              "Anywhere": (600, 215, 1000, 385)}
+# laid out like the game's map: New Austin in the west, West Elizabeth to the north-east, Mexico along the whole south
+REGION_BOX = {"West Elizabeth": (630, 40, 1160, 330), "New Austin": (40, 350, 830, 590), "Nuevo Paraiso": (40, 615, 1160, 770),
+              "Anywhere": (40, 170, 590, 330)}
+REGION_COLS = {"West Elizabeth": 4, "New Austin": 5, "Nuevo Paraiso": 6}   # pins per row
+TITLE_BOX = (70, 40, 560, 140)
+COMPASS = (1000, 470, 60)
 REGION_LABEL = {"Nuevo Paraiso": "Mexico"}        # shown on the map and in pin names
 ANYWHERE = {"hat_trick", "minigame", "bounty", "rank"}    # checks that are not tied to one territory (bounties count in the order
                                                   # you finish them; Bounty 9+ still need Mexico's Dead Eye in logic)
@@ -158,10 +168,18 @@ for name, data in location_table.items():
         rule.append(AREA_OPEN[data.area][0])   # Beta 3.0: Bounty 9-16 need Mexico Open, Bounty 17-20 West Elizabeth Open
     if data.category == "gang_kill" and data.group == "Reyes' Rebels":
         rule.append("we_open")   # the story mission that sets "West Elizabeth Open" is An Appointed Time
-    if rule:
+    if data.area in SETH_GATED_CLUSTERS:   # Beta 3.1: New Austin Only needs the Seth Missions Gate here (opt_long = other goals)
+        section["access_rules"] = [",".join(rule + ["seth_gate"]), ",".join(rule + ["opt_long"])]
+    elif rule:
         section["access_rules"] = [",".join(rule)]
-    if data.category in VIS:
-        section["visibility_rules"] = VIS[data.category](data)
+    vis = VIS[data.category](data) if data.category in VIS else []
+    in_new_austin = (data.area in NEW_AUSTIN_CLUSTERS if data.category == "story" else
+                     name in NEW_AUSTIN_STRANGERS if data.category == "stranger" else
+                     data.area in ("New Austin", "Seth's Graveyard"))
+    if not in_new_austin:   # Beta 3.1: hidden for the New Austin Only goal
+        vis = [v + ",opt_long" for v in vis] if vis else ["opt_long"]
+    if vis:
+        section["visibility_rules"] = vis
     pins.setdefault(pin, (region, data.category, []))[2].append(section)
     location_mapping[data.code] = [f"@{pin}/{name}"]
 
@@ -172,19 +190,20 @@ for pin, (region, cat, sections) in sorted(pins.items(), key=lambda kv: kv[1][1]
     per_region[region] = n + 1
     box = REGION_BOX[region]
     if region == "Anywhere":
-        x = box[0] + 62 + n * 92
+        x = box[0] + 75 + n * 130
         y = box[1] + 95
     else:
-        cols = 4 if box[2] - box[0] > 500 else 3
+        cols = REGION_COLS[region]
         x = box[0] + 80 + (n % cols) * ((box[2] - box[0] - 160) // (cols - 1))
-        y = box[1] + 95 + (n // cols) * 98
+        y = box[1] + 92 + (n // cols) * 92
     children.append({"name": pin, "map_locations": [{"map": "Map", "x": int(x), "y": int(y)}], "sections": sections})
 
 # the map picture is drawn once the pins are placed, so trees, cacti and huts stay clear of the pins and their labels
 rdr_icons.draw_map(os.path.join(OUT, "images/maps/map.png"), REGION_BOX, W, H, labels=REGION_LABEL,
                    keepout=[(c["map_locations"][0]["x"], c["map_locations"][0]["y"]) for c in children],
                    anywhere_pins=[(c["name"].split(" - ", 1)[1], c["map_locations"][0]["x"], c["map_locations"][0]["y"])
-                                  for c in children if c["name"].startswith("Anywhere - ")])
+                                  for c in children if c["name"].startswith("Anywhere - ")],
+                   title_box=TITLE_BOX, compass=COMPASS)
 
 # label every pin on the map picture
 img = Image.open(os.path.join(OUT, "images/maps/map.png"))
@@ -218,7 +237,7 @@ def grid_of(codes, per_row=6):
 
 grid = {"type": "array", "orientation": "vertical", "margin": "0,0", "content": [
     {"type": "group", "header": "Dead Eye", "content": grid_of([f"deadeye_{lv}" for lv in range(1, 5)], 4)},
-    {"type": "group", "header": "Story Progress", "content": grid_of([t[0] for t in STORY_TOGGLES], 4)},
+    {"type": "group", "header": "Story Progress", "content": grid_of([t[0] for t in STORY_TOGGLES] + ["seth_gate"], 4)},
     {"type": "group", "header": "Guns", "content": grid_of(guns)},
     {"type": "group", "header": "Throwables", "content": grid_of(throw, 4)},
     {"type": "group", "header": "Outfits", "content": grid_of(grid_outfits)},
@@ -267,10 +286,32 @@ local function set_count(code, n)
   if obj then obj.AcquiredCount = n end
 end
 
+-- Hinted checks: a check of ours that someone hinted gets a highlight (its pin changes colour): "priority" when the hinted
+-- item is progression, "no priority" otherwise. Uses Archipelago's hint list (data storage key _read_hints_<team>_<slot>).
+local function hints_key()
+  return "_read_hints_" .. tostring(Archipelago.TeamNumber) .. "_" .. tostring(Archipelago.PlayerNumber)
+end
+
+local function on_hints(key, value)
+  if key ~= hints_key() or not value or Highlight == nil then return end
+  for _, hint in ipairs(value) do
+    if hint.finding_player == Archipelago.PlayerNumber and not hint.found then
+      local v = LOCATION_MAPPING[hint.location]
+      local obj = v and Tracker:FindObjectForCode(v[1])
+      if obj then
+        if (hint.item_flags or 0) & 1 == 1 then obj.Highlight = Highlight.Priority else obj.Highlight = Highlight.NoPriority end
+      end
+    end
+  end
+end
+
 function onClear(slot_data)
   for _, v in pairs(LOCATION_MAPPING) do
     local obj = Tracker:FindObjectForCode(v[1])
-    if obj then obj.AvailableChestCount = obj.ChestCount end
+    if obj then
+      obj.AvailableChestCount = obj.ChestCount
+      if Highlight ~= nil then obj.Highlight = Highlight.None end
+    end
   end
   for _, v in pairs(ITEM_MAPPING) do
     local obj = Tracker:FindObjectForCode(v[1])
@@ -298,6 +339,11 @@ function onClear(slot_data)
   set_count("opt_fame", flag("fame_ranks", false) and 1 or 0)
   set_count("opt_honor_good", slot_data["honor_ranks"] == "good" and 1 or 0)
   set_count("opt_honor_bad", slot_data["honor_ranks"] == "bad" and 1 or 0)
+  set_count("opt_long", slot_data["goal"] == 2 and 0 or 1)
+  if Archipelago.SetNotify then
+    Archipelago:SetNotify({hints_key()})
+    Archipelago:Get({hints_key()})
+  end
 end
 
 function onItem(index, item_id, item_name, player_number)
@@ -320,55 +366,11 @@ function onLocation(location_id, location_name)
     if t then t.Active = true end
   end
   local v = LOCATION_MAPPING[location_id]
-  if not v then return end
-  local obj = Tracker:FindObjectForCode(v[1])
-  if obj then obj.AvailableChestCount = obj.AvailableChestCount - 1 end
-end
-
--- Hinted checks: a check of ours that someone hinted gets a highlight (its pin changes colour): "priority" when the hinted
--- item is progression, "no priority" otherwise. Uses Archipelago's hint list (data storage key _read_hints_<team>_<slot>).
-local function hints_key()
-  return "_read_hints_" .. tostring(Archipelago.TeamNumber) .. "_" .. tostring(Archipelago.PlayerNumber)
-end
-
-local function apply_hints(value)
-  if not value or Highlight == nil then return end
-  for _, hint in ipairs(value) do
-    if hint.finding_player == Archipelago.PlayerNumber and not hint.found then
-      local v = LOCATION_MAPPING[hint.location]
-      local obj = v and Tracker:FindObjectForCode(v[1])
-      if obj then
-        if (hint.item_flags or 0) & 1 == 1 then obj.Highlight = Highlight.Priority else obj.Highlight = Highlight.NoPriority end
-      end
-    end
-  end
-end
-
-local function on_hints(key, value)
-  if key == hints_key() then apply_hints(value) end
-end
-
-local base_clear = onClear
-function onClear(slot_data)
-  base_clear(slot_data)
-  if Highlight ~= nil then
-    for _, v in pairs(LOCATION_MAPPING) do
-      local obj = Tracker:FindObjectForCode(v[1])
-      if obj then obj.Highlight = Highlight.None end
-    end
-  end
-  if Archipelago.SetNotify then
-    Archipelago:SetNotify({hints_key()})
-    Archipelago:Get({hints_key()})
-  end
-end
-
-local base_location = onLocation
-function onLocation(location_id, location_name)
-  base_location(location_id, location_name)
-  local v = LOCATION_MAPPING[location_id]
   local obj = v and Tracker:FindObjectForCode(v[1])
-  if obj and Highlight ~= nil then obj.Highlight = Highlight.None end
+  if obj then
+    obj.AvailableChestCount = obj.AvailableChestCount - 1
+    if Highlight ~= nil then obj.Highlight = Highlight.None end
+  end
 end
 
 if Archipelago.AddSetReplyHandler then

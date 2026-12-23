@@ -2,10 +2,11 @@
 
 An `.apworld` is a zip of the `rdr1` folder. From the `apworld` folder:
 
-    zip -r rdr1.apworld rdr1 -x "*/__pycache__/*"
+    python ../tools/build_apworld.py rdr1 rdr1.apworld
 
-(or right-click the `rdr1` folder > Send to > Compressed folder, then rename `rdr1.zip` to `rdr1.apworld`).
-The zip must contain the `rdr1/` folder itself at its top level.
+Use the script rather than zipping by hand: it adds the apworld container version (`version` / `compatible_version`) to the
+built `archipelago.json`, which Archipelago needs to read the world version of an installed apworld. The source
+`archipelago.json` must not contain them (Archipelago's own tests check that).
 
 Tests: copy `rdr1` into an Archipelago source checkout's `worlds/` folder and run
 `python -m pytest worlds/rdr1/test`.
